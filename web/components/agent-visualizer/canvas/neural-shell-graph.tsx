@@ -15,21 +15,28 @@ import type { AnimationMode } from '@/lib/viewer-preferences'
 import {
   NEURAL_PALETTE,
   RUNTIME_COLORS,
+  buildLiveCosmos,
   buildNeuralModel,
   buildOverviewCards,
   clearNeuralSpriteCaches,
   detectSettledTransitions,
+  hitLiveCosmos,
   hitNeuralNode,
   hitOverviewSession,
   isAskStatus,
   layoutNeuralScene,
   neuralMotionInterval,
   neuralStatusText,
+  paintLiveCosmosBackdrop,
   paintNeuralBackdrop,
+  renderLiveCosmosFrame,
   renderNeuralFrame,
   renderOverviewFrame,
   statusColor,
+  stepLiveCosmos,
   stepNeuralSimulation,
+  type LiveCosmosState,
+  type LiveTarget,
   type NeuralCamera,
   type NeuralModel,
   type NeuralMotion,
@@ -72,6 +79,13 @@ interface Engine {
   pills: PlacedPill[]
   overviewCards: OverviewSessionEntry[]
   overviewKey: string
+  liveStates: Map<string, NeuralRenderState>
+  liveCosmos: LiveCosmosState | null
+  liveSnapshotsRef: Record<string, TeamSnapshot> | null
+  liveSessionsRef: SessionInfo[] | null
+  liveViewportKey: string
+  livePills: { sessionId: string; pill: PlacedPill }[]
+  hoverLive: LiveTarget | null
   camera: NeuralCamera
   hoverNodeId: string | null
   hoverSessionId: string | null
@@ -92,6 +106,13 @@ const createEngine = (): Engine => ({
   pills: [],
   overviewCards: [],
   overviewKey: '',
+  liveStates: new Map(),
+  liveCosmos: null,
+  liveSnapshotsRef: null,
+  liveSessionsRef: null,
+  liveViewportKey: '',
+  livePills: [],
+  hoverLive: null,
   camera: { ...DEFAULT_CAMERA },
   hoverNodeId: null,
   hoverSessionId: null,
@@ -126,11 +147,12 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
     fitTrigger,
   } = props
 
-  const [viewMode, setViewMode] = useState<'focus' | 'all'>('focus')
+  const [viewMode, setViewMode] = useState<'live' | 'focus' | 'all'>('live')
   const [menuOpen, setMenuOpen] = useState(false)
   const [hoveredTipNode, setHoveredTipNode] = useState<{
     node: NeuralNode
     parentName: string | null
+    sessionTitle?: string | null
     screenX: number
     screenY: number
   } | null>(null)
@@ -267,6 +289,83 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       return next
     }
 
+    if (curMode === 'live' && sessionCount > 1) {
+      const vpKey = `${viewport.width}x${viewport.height}`
+      const needBuild =
+        !engine.liveCosmos ||
+        engine.liveViewportKey !== vpKey ||
+        engine.liveSessionsRef !== curProps.sessions ||
+        engine.liveSnapshotsRef !== curProps.teamSnapshots
+      if (needBuild) {
+        engine.liveCosmos = buildLiveCosmos(
+          curProps.sessions,
+          curProps.teamSnapshots,
+          viewport,
+          engine.liveStates,
+          engine.clock,
+          animated,
+        )
+        engine.liveViewportKey = vpKey
+        engine.liveSessionsRef = curProps.sessions
+        engine.liveSnapshotsRef = curProps.teamSnapshots
+        engine.backdropKey = ''
+      }
+
+      const cosmos = engine.liveCosmos!
+      if (!cosmos.systems.length) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        ctx.fillStyle = NEURAL_PALETTE.bgMid
+        ctx.fillRect(0, 0, engine.width, engine.height)
+        if (canvas.dataset.loop !== 'idle') canvas.dataset.loop = 'idle'
+        engine.lastTs = 0
+        return null
+      }
+
+      hasMotion = cosmos.hasMotion
+      hasMerges = cosmos.systems.some(s => s.state.merges.length > 0 || s.state.emerges.length > 0)
+      pulsingCore = cosmos.systems.some(s => s.state.corePulse > 0.005)
+      const interval = neuralMotionInterval(hasMotion, {
+        visible: isVisible,
+        live: curProps.live,
+        mode: curProps.animationMode,
+        hasMerges,
+        pulsingCore,
+      })
+      const motion: NeuralMotion = interval === null ? 'still' : curProps.animationMode === 'low' ? 'low' : 'full'
+      if (interval !== null) engine.clock += dt * (curProps.animationSpeed ?? 1)
+
+      const selTarget: LiveTarget | null =
+        curProps.selectedSessionId && curProps.selectedAgentId
+          ? { sessionId: curProps.selectedSessionId, nodeId: curProps.selectedAgentId }
+          : null
+      stepLiveCosmos(cosmos, dt * (curProps.animationSpeed ?? 1), motion, engine.hoverLive, selTarget)
+
+      const sysSig = cosmos.systems
+        .map(s => `${s.sessionId}:${Math.round(s.state.cx)},${Math.round(s.state.cy)},${Math.round(s.state.model.shell.r)}`)
+        .join(';')
+      const liveBackdropKey = `live|${pxW}x${pxH}|${sysSig}`
+      if (engine.backdropKey !== liveBackdropKey) {
+        engine.backdrop = sizeCanvas(engine.backdrop, pxW, pxH)
+        const bgCtx = engine.backdrop.getContext('2d')!
+        bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        paintLiveCosmosBackdrop(bgCtx, cosmos)
+        engine.backdropKey = liveBackdropKey
+      }
+
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.drawImage(engine.backdrop!, 0, 0)
+
+      const { camera } = engine
+      ctx.setTransform(dpr * camera.scale, 0, 0, dpr * camera.scale, camera.x * dpr, camera.y * dpr)
+      engine.livePills = renderLiveCosmosFrame(ctx, cosmos, engine.clock, motion, engine.hoverLive, selTarget, dpr)
+
+      const next = time < engine.resizeUntil ? 16 : interval
+      const loopState = next === null ? 'idle' : 'running'
+      if (canvas.dataset.loop !== loopState) canvas.dataset.loop = loopState
+      if (next === null) engine.lastTs = 0
+      return next
+    }
+
     // Focus Mode (1 Neural Shell)
     if (!curSnap) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -292,7 +391,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
 
     const state = engine.renderState!
     hasMotion = state.model.hasMotion
-    hasMerges = state.merges.length > 0
+    hasMerges = state.merges.length > 0 || state.emerges.length > 0
     pulsingCore = state.corePulse > 0.005
 
     const interval = neuralMotionInterval(hasMotion, {
@@ -413,10 +512,13 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
   }, [fitTrigger, resetCamera])
 
   useEffect(() => {
-    if (viewMode === 'all') {
-      setHoveredTipNode(null)
-      setMenuOpen(false)
+    setHoveredTipNode(null)
+    if (engineRef.current) {
+      engineRef.current.hoverLive = null
+      engineRef.current.hoverNodeId = null
+      engineRef.current.hoverSessionId = null
     }
+    if (viewMode === 'all') setMenuOpen(false)
   }, [viewMode])
 
   useEffect(() => {
@@ -439,7 +541,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
     const canvas = canvasRef.current
     if (!canvas) return
     const onWheel = (event: WheelEvent) => {
-      if (latestRef.current.viewMode !== 'focus') return
+      if (latestRef.current.viewMode === 'all') return
       event.preventDefault()
       const engine = engineRef.current!
       const rect = canvas.getBoundingClientRect()
@@ -467,9 +569,8 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
 
   const dragRef = useRef<{ x: number; y: number; camX: number; camY: number; moved: boolean } | null>(null)
 
-  const syncHoverTip = useCallback((nodeId: string | null) => {
+  const syncHoverTipFromState = useCallback((state: NeuralRenderState | null, nodeId: string | null, sessionTitle: string | null = null) => {
     const engine = engineRef.current!
-    const state = engine.renderState
     if (!nodeId || !state) {
       setHoveredTipNode(null)
       return
@@ -482,7 +583,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
     const parentName = node.parentId ? (state.model.byId.get(node.parentId)?.name ?? null) : null
     const sx = node.x * engine.camera.scale + engine.camera.x
     const sy = node.y * engine.camera.scale + engine.camera.y
-    setHoveredTipNode({ node, parentName, screenX: sx, screenY: sy })
+    setHoveredTipNode({ node, parentName, sessionTitle, screenX: sx, screenY: sy })
   }, [])
 
   const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -502,7 +603,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
     if (drag) {
       const dx = event.clientX - drag.x
       const dy = event.clientY - drag.y
-      if (!drag.moved && Math.hypot(dx, dy) >= DRAG_SLOP && viewMode === 'focus') drag.moved = true
+      if (!drag.moved && Math.hypot(dx, dy) >= DRAG_SLOP && viewMode !== 'all') drag.moved = true
       if (drag.moved) {
         event.currentTarget.style.cursor = 'grabbing'
         engine.camera = { ...engine.camera, x: drag.camX + dx, y: drag.camY + dy }
@@ -522,18 +623,37 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       return
     }
 
-    const state = engine.renderState
-    if (!state) return
     const wx = (px - engine.camera.x) / engine.camera.scale
     const wy = (py - engine.camera.y) / engine.camera.scale
+
+    if (viewMode === 'live' && sessionChips.length > 1) {
+      const cosmos = engine.liveCosmos
+      if (!cosmos) return
+      const hit = hitLiveCosmos(cosmos, wx, wy, engine.livePills)
+      event.currentTarget.style.cursor = hit ? 'pointer' : 'grab'
+      const prevHit = engine.hoverLive
+      const changed = prevHit?.sessionId !== hit?.sessionId || prevHit?.nodeId !== hit?.nodeId
+      engine.hoverLive = hit
+      if (hit?.nodeId) {
+        const sys = cosmos.systems.find(s => s.sessionId === hit.sessionId)
+        syncHoverTipFromState(sys?.state ?? null, hit.nodeId, cosmos.systems.length > 1 ? (sys?.title ?? null) : null)
+      } else {
+        setHoveredTipNode(null)
+      }
+      if (changed) invalidate()
+      return
+    }
+
+    const state = engine.renderState
+    if (!state) return
     const hitId = hitNeuralNode(state, wx, wy, engine.pills)
     event.currentTarget.style.cursor = hitId ? 'pointer' : 'grab'
     if (engine.hoverNodeId !== hitId) {
       engine.hoverNodeId = hitId
-      syncHoverTip(hitId)
+      syncHoverTipFromState(state, hitId)
       invalidate()
     } else if (hitId) {
-      syncHoverTip(hitId)
+      syncHoverTipFromState(state, hitId)
     }
   }
 
@@ -559,10 +679,27 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       return
     }
 
-    const state = engine.renderState
-    if (!state) return
     const wx = (px - engine.camera.x) / engine.camera.scale
     const wy = (py - engine.camera.y) / engine.camera.scale
+
+    if (viewMode === 'live' && sessionChips.length > 1) {
+      const cosmos = engine.liveCosmos
+      if (!cosmos) return
+      const hit = hitLiveCosmos(cosmos, wx, wy, engine.livePills)
+      if (hit?.nodeId) {
+        if (hit.sessionId !== selectedSessionId) onSelectSession(hit.sessionId)
+        props.onSelect(hit.nodeId === selectedAgentId && hit.sessionId === selectedSessionId ? null : hit.nodeId)
+      } else if (hit) {
+        if (hit.sessionId !== selectedSessionId) onSelectSession(hit.sessionId)
+        props.onSelect(null)
+      } else {
+        props.onSelect(null)
+      }
+      return
+    }
+
+    const state = engine.renderState
+    if (!state) return
     const hitId = hitNeuralNode(state, wx, wy, engine.pills)
     props.onSelect(hitId && hitId !== selectedAgentId ? hitId : null)
   }
@@ -570,9 +707,10 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
   const onPointerLeave = () => {
     dragRef.current = null
     const engine = engineRef.current!
-    if (engine.hoverNodeId !== null || engine.hoverSessionId !== null) {
+    if (engine.hoverNodeId !== null || engine.hoverSessionId !== null || engine.hoverLive !== null) {
       engine.hoverNodeId = null
       engine.hoverSessionId = null
+      engine.hoverLive = null
       setHoveredTipNode(null)
       invalidate()
     }
@@ -596,8 +734,31 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
     invalidate()
   }
 
+  const workingChips = useMemo(() => sessionChips.filter(ch => ch.hasMotion), [sessionChips])
+
   const statItems = useMemo(() => {
     const items: { key: string; label: string; color: string }[] = []
+    if (viewMode === 'live' && sessionChips.length > 1) {
+      if (!workingChips.length) {
+        items.push({ key: 'live-idle', label: 'all idle · showing latest', color: NEURAL_PALETTE.muted })
+        return items
+      }
+      let working = 0, needsYou = 0, returning = 0, failed = 0, settled = 0
+      for (const ch of workingChips) {
+        working += ch.counts.working
+        needsYou += ch.counts.needsYou
+        returning += ch.counts.returning
+        failed += ch.counts.failed
+        settled += ch.counts.settled
+      }
+      if (working) items.push({ key: 'working', label: `${working} working`, color: NEURAL_PALETTE.run })
+      if (needsYou) items.push({ key: 'needsYou', label: `${needsYou} needs you`, color: NEURAL_PALETTE.ask })
+      if (returning) items.push({ key: 'returning', label: `${returning} returning`, color: NEURAL_PALETTE.sent })
+      if (failed) items.push({ key: 'failed', label: `${failed} failed`, color: NEURAL_PALETTE.fail })
+      if (settled) items.push({ key: 'settled', label: `${settled} settled`, color: NEURAL_PALETTE.settle })
+      if (!items.length) items.push({ key: 'live-lead', label: `${workingChips.length} active lead`, color: NEURAL_PALETTE.run })
+      return items
+    }
     if (viewMode === 'all' && sessionChips.length > 1) {
       let working = 0, needsYou = 0, returning = 0, failed = 0, settled = 0
       for (const ch of sessionChips) {
@@ -637,10 +798,10 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       })
     }
     return items
-  }, [hudModel, sessionChips, viewMode])
+  }, [hudModel, sessionChips, viewMode, workingChips])
 
   const tipStyle = useMemo(() => {
-    if (!hoveredTipNode || viewMode !== 'focus') return { display: 'none' } as const
+    if (!hoveredTipNode || viewMode === 'all') return { display: 'none' } as const
     const w = engineRef.current?.width || 380
     const h = engineRef.current?.height || 400
     const tw = tipRef.current?.offsetWidth || 230
@@ -652,33 +813,56 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
     if (top + th > h - 8) top = hoveredTipNode.screenY - 16 - th
     top = clampVal(top, 8, Math.max(8, h - th - 8))
     const n = hoveredTipNode.node
-    const accent = n.kind === 'dust' ? (n.runtime ? RUNTIME_COLORS[n.runtime] : NEURAL_PALETTE.settle) : n.kind === 'lead' ? NEURAL_PALETTE.lead : statusColor(n.status)
+    const accent =
+      n.kind === 'dust'
+        ? n.status === 'failed'
+          ? NEURAL_PALETTE.fail
+          : n.runtime
+          ? RUNTIME_COLORS[n.runtime]
+          : NEURAL_PALETTE.settle
+        : n.kind === 'lead'
+        ? NEURAL_PALETTE.lead
+        : statusColor(n.status)
     return { display: 'block' as const, left: `${Math.round(left)}px`, top: `${Math.round(top)}px`, borderColor: `${accent}88` }
   }, [hoveredTipNode, viewMode])
 
   const waitingButton = globalWaiting?.nodes[0]
-  const activeDotColor = hudModel?.counts.needsYou
-    ? NEURAL_PALETTE.ask
-    : hudModel?.hasMotion
-    ? NEURAL_PALETTE.run
-    : NEURAL_PALETTE.muted
+  const liveHasWait = workingChips.some(ch => ch.needsYou > 0)
+  const activeDotColor =
+    viewMode === 'live' && sessionChips.length > 1
+      ? liveHasWait
+        ? NEURAL_PALETTE.ask
+        : workingChips.length > 0
+        ? NEURAL_PALETTE.run
+        : NEURAL_PALETTE.muted
+      : hudModel?.counts.needsYou
+      ? NEURAL_PALETTE.ask
+      : hudModel?.hasMotion
+      ? NEURAL_PALETTE.run
+      : NEURAL_PALETTE.muted
   const selectedChipId = hudModel?.sessionId ?? selectedSessionId
+  const triggerLabel =
+    viewMode === 'live' && sessionChips.length > 1
+      ? workingChips.length > 0
+        ? `Live · ${workingChips.length} Working`
+        : 'Live · All Idle'
+      : hudModel?.title ?? 'Waiting for team'
 
   return (
     <div className="af-ns" data-view-mode={viewMode}>
       <div className="af-ns-hud" ref={hudRef}>
         <div className="af-ns-head">
-          {viewMode === 'focus' && sessionChips.length > 1 ? (
+          {viewMode !== 'all' && sessionChips.length > 1 ? (
             <button
               type="button"
               className="af-ns-session-trigger"
               aria-haspopup="listbox"
               aria-expanded={menuOpen}
-              title={hudModel?.title ?? 'Switch T3 session'}
+              title={triggerLabel}
               onClick={() => setMenuOpen(open => !open)}
             >
               <span className="af-ns-chip-dot" style={{ background: activeDotColor }} aria-hidden="true" />
-              <span className="af-ns-session-trigger-title">{hudModel?.title ?? 'Waiting for team'}</span>
+              <span className="af-ns-session-trigger-title">{triggerLabel}</span>
               <span className="af-ns-session-trigger-count">{sessionChips.length}</span>
               <span className="af-ns-caret" aria-hidden="true">{menuOpen ? '▴' : '▾'}</span>
             </button>
@@ -708,14 +892,32 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
           )}
           {sessionChips.length > 1 && (
             <div className="af-ns-view-switch" role="group" aria-label="Session view">
-              <button type="button" aria-pressed={viewMode === 'focus'} onClick={() => setViewMode('focus')}>Focus</button>
+              <button type="button" aria-pressed={viewMode === 'live'} onClick={() => { setViewMode('live'); setMenuOpen(false); resetCamera() }}>Live</button>
+              <button type="button" aria-pressed={viewMode === 'focus'} onClick={() => { setViewMode('focus'); setMenuOpen(false); resetCamera() }}>Focus</button>
               <button type="button" aria-pressed={viewMode === 'all'} onClick={() => { setViewMode('all'); setMenuOpen(false) }}>All</button>
             </div>
           )}
         </div>
 
-        {menuOpen && viewMode === 'focus' && sessionChips.length > 1 && (
+        {menuOpen && viewMode !== 'all' && sessionChips.length > 1 && (
           <div className="af-ns-dropdown" role="listbox" aria-label="T3 sessions">
+            <button
+              type="button"
+              role="option"
+              aria-selected={viewMode === 'live'}
+              className="af-ns-option"
+              onClick={() => {
+                setMenuOpen(false)
+                setViewMode('live')
+                resetCamera()
+              }}
+            >
+              <span className="af-ns-chip-dot" style={{ background: workingChips.length ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted }} aria-hidden="true" />
+              <span className="af-ns-option-title">Live · Combined Working Leads</span>
+              <span className="af-ns-option-meta" style={{ color: workingChips.length ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted }}>
+                {workingChips.length} working
+              </span>
+            </button>
             {sessionChips.map(chip => {
               const dotColor = chip.needsYou > 0 ? NEURAL_PALETTE.ask : chip.hasMotion ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted
               const meta = chip.needsYou > 0
@@ -724,26 +926,35 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
                 ? `${chip.counts.working} working`
                 : chip.counts.returning > 0
                 ? `${chip.counts.returning} returning`
+                : chip.counts.failed > 0 && !chip.counts.settled
+                ? `${chip.counts.failed} failed`
                 : chip.counts.settled > 0
                 ? `${chip.counts.settled} settled`
                 : 'idle'
-              const metaColor = chip.needsYou > 0 ? NEURAL_PALETTE.ask : chip.counts.working > 0 ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted
+              const metaColor = chip.needsYou > 0
+                ? NEURAL_PALETTE.ask
+                : chip.counts.working > 0
+                ? NEURAL_PALETTE.run
+                : chip.counts.failed > 0 && !chip.counts.settled
+                ? NEURAL_PALETTE.fail
+                : NEURAL_PALETTE.muted
               return (
                 <button
                   key={chip.id}
                   type="button"
                   role="option"
-                  aria-selected={chip.id === selectedChipId}
+                  aria-selected={viewMode === 'focus' && chip.id === selectedChipId}
                   className="af-ns-option"
                   data-attention={chip.needsYou > 0 ? 'true' : undefined}
                   title={chip.title}
                   onClick={() => {
                     setMenuOpen(false)
+                    setViewMode('focus')
                     if (chip.id !== selectedChipId) {
                       onSelectSession(chip.id)
                       props.onSelect(null)
-                      resetCamera()
                     }
+                    resetCamera()
                   }}
                 >
                   <span className="af-ns-chip-dot" style={{ background: dotColor }} aria-hidden="true" />
@@ -767,19 +978,46 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
           onPointerCancel={onPointerUp}
           onPointerLeave={onPointerLeave}
           onDoubleClick={event => {
-            const state = engineRef.current?.renderState
-            if (!state) return
+            const engine = engineRef.current!
             const rect = event.currentTarget.getBoundingClientRect()
-            const { camera } = engineRef.current!
+            const { camera } = engine
             const wx = (event.clientX - rect.left - camera.x) / camera.scale
             const wy = (event.clientY - rect.top - camera.y) / camera.scale
-            if (!hitNeuralNode(state, wx, wy, engineRef.current!.pills)) resetCamera()
+            if (viewMode === 'live' && sessionChips.length > 1) {
+              const cosmos = engine.liveCosmos
+              if (!cosmos) return
+              const hit = hitLiveCosmos(cosmos, wx, wy, engine.livePills)
+              if (hit) {
+                const sys = cosmos.systems.find(s => s.sessionId === hit.sessionId)
+                if (!hit.nodeId || hit.nodeId === sys?.state.model.lead.id) {
+                  props.onSelectSession(hit.sessionId)
+                  props.onSelect(null)
+                  setViewMode('focus')
+                  resetCamera()
+                }
+              } else {
+                resetCamera()
+              }
+              return
+            }
+            const state = engine.renderState
+            if (!state) return
+            if (!hitNeuralNode(state, wx, wy, engine.pills)) resetCamera()
           }}
         />
         <div className="af-ns-tip" ref={tipRef} style={tipStyle} role="tooltip">
           {hoveredTipNode && (() => {
             const n = hoveredTipNode.node
-            const accent = n.kind === 'dust' ? (n.runtime ? RUNTIME_COLORS[n.runtime] : NEURAL_PALETTE.settle) : n.kind === 'lead' ? NEURAL_PALETTE.lead : statusColor(n.status)
+            const accent =
+              n.kind === 'dust'
+                ? n.status === 'failed'
+                  ? NEURAL_PALETTE.fail
+                  : n.runtime
+                  ? RUNTIME_COLORS[n.runtime]
+                  : NEURAL_PALETTE.settle
+                : n.kind === 'lead'
+                ? NEURAL_PALETTE.lead
+                : statusColor(n.status)
             return (
               <>
                 <div className="af-ns-tip-name">{n.name}</div>
@@ -787,6 +1025,9 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
                   <i style={{ background: accent }} aria-hidden="true" />
                   <span>{(n.kind === 'lead' ? 'Lead · ' : '') + neuralStatusText(n)}</span>
                 </div>
+                {hoveredTipNode.sessionTitle && (
+                  <div className="af-ns-tip-row">Team <span>{hoveredTipNode.sessionTitle}</span></div>
+                )}
                 {hoveredTipNode.parentName && (
                   <div className="af-ns-tip-row">Reports to <span>{hoveredTipNode.parentName}</span></div>
                 )}

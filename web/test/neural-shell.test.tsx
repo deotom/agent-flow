@@ -8,19 +8,26 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import type { SessionInfo } from '../lib/bridge-types'
 import type { AgentRuntime, TeamAgentRow, TeamSnapshot, TeamTaskRow } from '../lib/team-types'
 import {
+  NEURAL_PALETTE,
+  buildLiveCosmos,
   buildNeuralModel,
   buildOverviewCards,
   clearNeuralSpriteCaches,
   computeVisibleLabels,
   detectSettledTransitions,
+  hitLiveCosmos,
   hitNeuralNode,
   hitOverviewSession,
   layoutNeuralScene,
   neuralMotionInterval,
+  paintLiveCosmosBackdrop,
   paintNeuralBackdrop,
+  renderLiveCosmosFrame,
   renderNeuralFrame,
   renderOverviewFrame,
+  stepLiveCosmos,
   stepNeuralSimulation,
+  type NeuralRenderState,
 } from '../components/agent-visualizer/canvas/neural-shell-engine'
 
 const require = createRequire(import.meta.url)
@@ -201,8 +208,10 @@ describe('neural-shell-engine', () => {
     assert.equal(model.counts.failed, 1)
     assert.equal(model.hasMotion, true)
     assert.equal(model.solo, false)
-    assert.equal(model.shell.verts.length, 45)
-    assert.ok(model.shell.edges.length >= 45)
+    assert.equal(model.shell.verts.length, 46)
+    assert.ok(model.shell.edges.length >= 46)
+    assert.equal(model.byId.get('w-fail')?.kind, 'dust')
+    assert.equal(model.byId.get('w-fail')?.color, NEURAL_PALETTE.fail)
     assert.equal(model.byId.get('w-sent')?.status, 'sent')
     assert.equal(model.byId.get('w-wait')?.kind, 'worker')
   })
@@ -287,6 +296,172 @@ describe('neural-shell-engine', () => {
     assert.ok(freeVel > 0.04)
     for (let i = 0; i < 10; i++) stepNeuralSimulation(stateOrbit, 0.05, 'full', 'w1', null)
     assert.ok(stateOrbit.orbitVel < freeVel * 0.2)
+
+    // Failed worker folds into crimson 3D shell vertex, and re-emerges to outer orbit when resumed.
+    const snapRun = makeTeam([makeLead(), makeAgent('f1', { status: 'running' })], [makeTask('f1', { status: 'working', delivery: 'none' })])
+    const snapFail = makeTeam([makeLead(), makeAgent('f1', { status: 'failed' })], [makeTask('f1', { status: 'failed', delivery: 'none' })])
+    const snapResume = makeTeam([makeLead(), makeAgent('f1', { status: 'running' })], [makeTask('f1', { status: 'working', delivery: 'none' })])
+
+    const stRun = layoutNeuralScene(buildNeuralModel(snapRun), viewport)
+    const stFail = layoutNeuralScene(buildNeuralModel(snapFail), viewport, stRun)
+    detectSettledTransitions(stRun, stFail, 2.0, true, true)
+    assert.equal(stFail.merges.length, 1)
+    assert.equal(stFail.merges[0].rtCol, NEURAL_PALETTE.fail)
+    for (let i = 0; i < 4; i++) stepNeuralSimulation(stFail, 0.5, 'full', null, null)
+    assert.equal(stFail.merges.length, 0)
+    assert.equal(stFail.model.byId.get('f1')?.kind, 'dust')
+
+    const stResume = layoutNeuralScene(buildNeuralModel(snapResume), viewport, stFail)
+    detectSettledTransitions(stFail, stResume, 4.0, true, true)
+    assert.equal(stResume.emerges.length, 1)
+    assert.equal(stResume.emerges[0].id, 'f1')
+    assert.equal(stResume.model.byId.get('f1')?.kind, 'worker')
+    for (let i = 0; i < 3; i++) stepNeuralSimulation(stResume, 0.45, 'full', null, null)
+    assert.equal(stResume.emerges.length, 0)
+  })
+
+  it('keeps tight orbit geometry across tall portrait and wide landscape panes', () => {
+    const settled = Array.from({ length: 46 }, (_, i) => makeAgent(`s-${i}`, { runtime: RUNTIMES[i % RUNTIMES.length], status: 'done' }))
+    const settledTasks = settled.map(a => makeTask(a.id, { delivery: 'received' }))
+    const snap = makeTeam([
+      makeLead(),
+      ...settled,
+      makeAgent('w1', { status: 'running' }),
+      makeAgent('w2', { status: 'thinking' }),
+    ], [
+      ...settledTasks,
+      makeTask('w1', { status: 'working', delivery: 'none' }),
+      makeTask('w2', { status: 'working', delivery: 'none' }),
+    ])
+    const model = buildNeuralModel(snap)
+
+    for (const vp of [{ width: 380, height: 1032 }, { width: 1284, height: 757 }]) {
+      const state = layoutNeuralScene(model, vp)
+      assert.ok(state.ry <= state.model.shell.r * 2.2, `ry ${state.ry} exceeded 2.2x shellR ${state.model.shell.r} at ${vp.width}x${vp.height}`)
+      assert.ok(state.rx <= state.model.shell.r * 2.2, `rx ${state.rx} exceeded 2.2x shellR ${state.model.shell.r} at ${vp.width}x${vp.height}`)
+    }
+  })
+
+  it('renders energetic 3D chords, motes, and precession while preserving zero shadowBlur and live gradients', () => {
+    withMockDocument(() => {
+      const liveRec: CanvasRecorder = { gradients: 0, maxShadowBlur: 0, texts: [], draws: 0 }
+      const liveCtx = createMockCanvasContext(liveRec)
+      const settled = Array.from({ length: 24 }, (_, i) => makeAgent(`v-${i}`, { runtime: RUNTIMES[i % RUNTIMES.length], status: 'done' }))
+      const snap = makeTeam([makeLead(), ...settled, makeAgent('w1', { status: 'running' })], [
+        ...settled.map(s => makeTask(s.id, { delivery: 'received' })),
+        makeTask('w1', { status: 'working', delivery: 'none' }),
+      ])
+      const state = layoutNeuralScene(buildNeuralModel(snap), { width: 900, height: 600 })
+      assert.ok(state.model.shell.chords.length > 0)
+      assert.ok(state.model.shell.motes.length > 0)
+
+      renderNeuralFrame(liveCtx, state, 2.0, 'full', null, null, 2)
+      const posA = state.model.shell.verts.slice(0, 6).map(v => [v.x, v.y])
+      renderNeuralFrame(liveCtx, state, 3.5, 'full', null, null, 2)
+      const posB = state.model.shell.verts.slice(0, 6).map(v => [v.x, v.y])
+
+      const moved = posA.some((p, idx) => Math.hypot(p[0] - posB[idx][0], p[1] - posB[idx][1]) > 1)
+      assert.ok(moved, '3D geodesic shell vertices must rotate and breathe cleanly over time')
+      assert.equal(liveRec.gradients, 0)
+      assert.equal(liveRec.maxShadowBlur, 0)
+    })
+  })
+
+  it('builds seamless Live multi-working-lead cosmos, avoids overlaps, brakes per system, and enforces 0 FPS idle fallback', () => {
+    withMockDocument(offscreens => {
+      const liveRec: CanvasRecorder = { gradients: 0, maxShadowBlur: 0, texts: [], draws: 0 }
+      const liveCtx = createMockCanvasContext(liveRec)
+
+      const sessions: SessionInfo[] = [
+        { id: 't3:idle1', label: 'Idle 1', status: 'completed', startTime: 1, lastActivityTime: 10 },
+        { id: 't3:w1', label: 'Work 1', status: 'active', startTime: 2, lastActivityTime: 20 },
+        { id: 't3:w2', label: 'Work 2', status: 'active', startTime: 3, lastActivityTime: 30 },
+        { id: 't3:w3', label: 'Work 3', status: 'active', startTime: 4, lastActivityTime: 40 },
+        { id: 't3:w4', label: 'Work 4', status: 'active', startTime: 5, lastActivityTime: 50 },
+        { id: 't3:idle2', label: 'Idle 2', status: 'completed', startTime: 6, lastActivityTime: 60 },
+      ]
+      const makeWorking = (id: string, ask = false) => makeTeam(
+        [
+          makeLead(),
+          makeAgent(`${id}-s1`, { status: 'done' }),
+          makeAgent(`${id}-s2`, { status: 'done' }),
+          makeAgent(`${id}-run`, { status: ask ? 'waiting_approval' : 'running' }),
+        ],
+        [
+          makeTask(`${id}-s1`, { delivery: 'received' }),
+          makeTask(`${id}-s2`, { delivery: 'received' }),
+          makeTask(`${id}-run`, { status: 'working', delivery: 'none' }),
+        ],
+        id,
+        id,
+      )
+      const allSnaps: Record<string, TeamSnapshot> = {
+        't3:idle1': makeTeam([makeLead({ status: 'idle' })], [], 't3:idle1', 'Idle 1'),
+        't3:w1': makeWorking('t3:w1', false),
+        't3:w2': makeWorking('t3:w2', true),
+        't3:w3': makeWorking('t3:w3', false),
+        't3:w4': makeWorking('t3:w4', false),
+        't3:idle2': makeTeam([makeLead({ status: 'idle' })], [], 't3:idle2', 'Idle 2'),
+      }
+
+      // Filters strictly to working sessions when mixed with idle sessions.
+      const prevMap = new Map<string, NeuralRenderState>()
+      const cosmos2 = buildLiveCosmos(sessions.slice(0, 3), allSnaps, { width: 1280, height: 760 }, prevMap, 1.0, true)
+      assert.equal(cosmos2.systems.length, 2)
+      assert.equal(cosmos2.isFallbackIdle, false)
+      assert.equal(cosmos2.hasMotion, true)
+      assert.equal(cosmos2.systems[0].sessionId, 't3:w2', 'Needs-you working system should rank first')
+
+      // Check non-overlapping orbits across N=2, 3, 4 on both portrait and landscape viewports.
+      for (const n of [2, 3, 4]) {
+        const subSessions = sessions.slice(1, 1 + n)
+        for (const vp of [{ width: 380, height: 900 }, { width: 1280, height: 760 }]) {
+          const c = buildLiveCosmos(subSessions, allSnaps, vp, new Map(), 1.0, true)
+          assert.equal(c.systems.length, n)
+          for (let i = 0; i < c.systems.length; i++) {
+            for (let j = i + 1; j < c.systems.length; j++) {
+              const a = c.systems[i].state, b = c.systems[j].state
+              const dist = Math.hypot(a.cx - b.cx, a.cy - b.cy)
+              assert.ok(dist >= (a.rx + b.rx) * 0.92, `Overlap at N=${n} ${vp.width}x${vp.height}: dist=${dist}, rx=${a.rx}+${b.rx}`)
+            }
+          }
+        }
+      }
+
+      // All-idle fallback shows latest idle team cleanly at 0 FPS.
+      const idleOnly = buildLiveCosmos(
+        [sessions[0], sessions[5]],
+        allSnaps,
+        { width: 900, height: 600 },
+        new Map(),
+        1.0,
+        true,
+      )
+      assert.equal(idleOnly.systems.length, 1)
+      assert.equal(idleOnly.isFallbackIdle, true)
+      assert.equal(idleOnly.hasMotion, false)
+      assert.equal(neuralMotionInterval(idleOnly.hasMotion, { visible: true, live: true, mode: 'full' }), null)
+
+      // Per-system hover braking & Live cosmos rendering / hit-testing invariants.
+      for (let i = 0; i < 8; i++) stepLiveCosmos(cosmos2, 0.05, 'full', null, null)
+      for (let i = 0; i < 12; i++) stepLiveCosmos(cosmos2, 0.05, 'full', { sessionId: 't3:w2', nodeId: 't3:w2-run' }, null)
+      assert.ok(cosmos2.systems[0].state.orbitVel < 0.02, 'hovered system must brake smoothly')
+      assert.ok(cosmos2.systems[1].state.orbitVel > 0.05, 'non-hovered working system must continue orbiting')
+
+      const bgCtx = document.createElement('canvas').getContext('2d')!
+      paintLiveCosmosBackdrop(bgCtx, cosmos2)
+      const pills = renderLiveCosmosFrame(liveCtx, cosmos2, 2.5, 'full', { sessionId: 't3:w2', nodeId: 't3:w2-run' }, null, 2)
+      assert.ok(pills.length >= 1)
+
+      const s0Node = cosmos2.systems[0].state.model.byId.get('t3:w2-run')!
+      assert.deepEqual(hitLiveCosmos(cosmos2, s0Node.x, s0Node.y, pills), { sessionId: 't3:w2', nodeId: 't3:w2-run' })
+      const s1Lead = cosmos2.systems[1].state
+      assert.deepEqual(hitLiveCosmos(cosmos2, s1Lead.cx, s1Lead.cy, pills), { sessionId: 't3:w1', nodeId: 'lead' })
+
+      assert.equal(liveRec.gradients, 0)
+      assert.equal(liveRec.maxShadowBlur, 0)
+      assert.ok(offscreens.length > 0 && offscreens.every(r => r.maxShadowBlur === 0))
+    })
   })
 
   it('renders Focus & All modes with zero shadows/live gradients, hover-only pills, and accurate hit-testing', () => {
@@ -403,6 +578,7 @@ describe('NeuralShellGraph SSR & CSS guards', () => {
         onSelect={() => {}}
       />,
     )
+    assert.match(multiHtml, />Live<\/button>/)
     assert.match(multiHtml, />Focus<\/button>/)
     assert.match(multiHtml, />All<\/button>/)
     assert.match(multiHtml, /class="af-ns-session-trigger"/)

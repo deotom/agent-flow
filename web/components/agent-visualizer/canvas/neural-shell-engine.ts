@@ -17,6 +17,7 @@ import type { AnimationMode } from '@/lib/viewer-preferences'
 const TAU = Math.PI * 2
 const STILL_T = 4.3
 const MERGE_DURATION_SEC = 1.85
+const EMERGE_DURATION_SEC = 1.15
 const SANS = '"Segoe UI Variable Text", "Segoe UI", "Leelawadee UI", system-ui, -apple-system, "Noto Sans Thai", sans-serif'
 const MONO = '"Cascadia Mono", Consolas, "SFMono-Regular", monospace'
 
@@ -153,11 +154,31 @@ export interface NeuralShellEdge {
   mergeRef?: MergeTransition | null
 }
 
+export interface NeuralShellChord {
+  a: NeuralNode
+  b: NeuralNode
+  spd: number
+  ph: number
+  col: string
+}
+
+export interface NeuralShellMote {
+  tiltX: number
+  tiltY: number
+  tiltZ: number
+  spd: number
+  ph: number
+  rF: number
+  col: string
+}
+
 export interface NeuralShellGeometry {
   r: number
   verts: NeuralNode[]
   edges: NeuralShellEdge[]
   spokes: NeuralNode[]
+  chords: NeuralShellChord[]
+  motes: NeuralShellMote[]
 }
 
 export interface NeuralCounts {
@@ -199,6 +220,15 @@ export interface MergeTransition {
   newEdges: NeuralShellEdge[]
 }
 
+export interface EmergeTransition {
+  id: string
+  node: NeuralNode
+  startX: number
+  startY: number
+  color: string
+  p: number
+}
+
 export interface NeuralViewport {
   width: number
   height: number
@@ -223,6 +253,7 @@ export interface NeuralRenderState {
   orbitVel: number
   corePulse: number
   merges: MergeTransition[]
+  emerges: EmergeTransition[]
 }
 
 export interface OverviewSessionEntry {
@@ -415,8 +446,8 @@ export function buildShellGeometry(dust: NeuralNode[], solo: boolean, radius = 9
       d.vx = ux * radius
       d.vy = uy * radius
       d.vz = uz * radius
-      d.color = d.runtime ? RUNTIME_COLORS[d.runtime] : NEURAL_PALETTE.settle
-      d.tw = hash01(`${d.id}tw`) < 0.28 ? 1.1 + hash01(`${d.id}tv`) * 1.3 : 0
+      d.color = d.status === 'failed' ? NEURAL_PALETTE.fail : d.runtime ? RUNTIME_COLORS[d.runtime] : NEURAL_PALETTE.settle
+      d.tw = d.status === 'failed' ? 1.8 : hash01(`${d.id}tw`) < 0.36 ? 1.2 + hash01(`${d.id}tv`) * 1.4 : 0
       d.ph = hash01(`${d.id}ph`) * TAU
       d.r = 5
       verts.push(d)
@@ -451,7 +482,46 @@ export function buildShellGeometry(dust: NeuralNode[], solo: boolean, radius = 9
   const spokes: NeuralNode[] = []
   for (let i = 0; i < verts.length; i += step) spokes.push(verts[i])
 
-  return { r: radius, verts, edges, spokes }
+  // Deterministic cross-hemisphere neural chords & skimming 3D micro-motes
+  const chords: NeuralShellChord[] = []
+  if (verts.length >= 4) {
+    const chordCount = Math.min(20, Math.max(8, Math.floor(verts.length * 0.6)))
+    const chordPairs: { i: number; j: number; d2: number }[] = []
+    for (let i = 0; i < verts.length; i++) {
+      const j = (i + Math.max(2, Math.floor(verts.length * 0.42))) % verts.length
+      if (i === j) continue
+      const a = verts[i], b = verts[j]
+      const dx = a.ux - b.ux, dy = a.uy - b.uy, dz = a.uz - b.uz
+      chordPairs.push({ i, j, d2: dx * dx + dy * dy + dz * dz })
+    }
+    chordPairs.sort((u, v) => v.d2 - u.d2)
+    for (let k = 0; k < Math.min(chordCount, chordPairs.length); k++) {
+      const { i, j } = chordPairs[k]
+      const a = verts[i], b = verts[j]
+      const seed = `${a.id}-${b.id}`
+      chords.push({
+        a,
+        b,
+        spd: 2.2 + hash01(`${seed}cs`) * 3.0,
+        ph: hash01(`${seed}cp`) * TAU,
+        col: a.color === NEURAL_PALETTE.fail || b.color === NEURAL_PALETTE.fail ? NEURAL_PALETTE.fail : b.color,
+      })
+    }
+  }
+
+  const moteSeed = Math.max(1, Math.floor(hash01(verts[0]?.id ?? 'mote') * 999983))
+  const moteRand = prng(moteSeed)
+  const motes: NeuralShellMote[] = Array.from({ length: 18 }, (_, idx) => ({
+    tiltX: (moteRand() - 0.5) * 2.4,
+    tiltY: (moteRand() - 0.5) * 2.4,
+    tiltZ: (moteRand() - 0.5) * 2.4,
+    spd: (idx % 2 === 0 ? 1 : -1) * (1.25 + moteRand() * 1.65),
+    ph: moteRand() * TAU,
+    rF: 0.86 + moteRand() * 0.3,
+    col: idx % 5 === 0 ? NEURAL_PALETTE.lead : idx % 3 === 0 ? NEURAL_PALETTE.think : NEURAL_PALETTE.run,
+  }))
+
+  return { r: radius, verts, edges, spokes, chords, motes }
 }
 
 export function scaleShellGeometry(shell: NeuralShellGeometry, radius: number): void {
@@ -580,8 +650,8 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
     byId.get(n.parentId)!.kids.push(n)
   }
 
-  // Mark nodes that must stay on the outer orbit: anything active/waiting/returning/failed, OR parent with live descendants
-  const isSettledLeaf = (st: NeuralStatus) => st === 'received' || st === 'cancelled'
+  // Workers that are settled, cancelled, or failed fold onto the 3D shell unless holding active descendants
+  const isShellLeaf = (st: NeuralStatus) => st === 'received' || st === 'cancelled' || st === 'failed'
   const staysOuter = new Set<string>([lead.id])
   const markAncestors = (n: NeuralNode) => {
     let cur: NeuralNode | undefined = n
@@ -591,7 +661,7 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
     }
   }
   for (const n of rawNodes) {
-    if (n.id !== lead.id && !isSettledLeaf(n.status)) markAncestors(n)
+    if (n.id !== lead.id && !isShellLeaf(n.status)) markAncestors(n)
   }
 
   const live: NeuralNode[] = []
@@ -690,32 +760,42 @@ export function neuralMotionInterval(
 /* ------------------------------------------------------------ layout & live polar orbits */
 
 function orbitPoint(cx: number, cy: number, rx: number, ry: number, narrow: boolean, f: number, ang: number): [number, number] {
-  const w = narrow ? ang + 0.22 * Math.sin(2 * ang) : ang
+  const w = narrow ? ang + 0.06 * Math.sin(2 * ang) : ang
   return [cx + rx * f * Math.cos(w), cy + ry * f * Math.sin(w)]
 }
 
-export function layoutNeuralScene(model: NeuralModel, viewport: NeuralViewport, prev?: NeuralRenderState | null): NeuralRenderState {
+export function layoutNeuralScene(
+  model: NeuralModel,
+  viewport: NeuralViewport,
+  prev?: NeuralRenderState | null,
+  custom?: { cx: number; cy: number; rx: number; ry: number; shellR: number; k?: number },
+): NeuralRenderState {
   const { width, height } = viewport
   const narrow = width < 520
-  const k = narrow ? 0.86 : clamp(Math.min(width, height) / 580, 0.9, 1.15)
-  const cx = width / 2
-  const cy = height / 2
+  const k = custom?.k ?? (narrow ? 0.86 : clamp(Math.min(width, height) / 580, 0.9, 1.15))
+  const cx = custom?.cx ?? width / 2
+  const cy = custom?.cy ?? height / 2
   const minDim = Math.min(width, height)
 
-  const shellR = model.solo
-    ? clamp(minDim * (narrow ? 0.22 : 0.2), 50, 108)
-    : model.dust.length >= 24
-    ? clamp(minDim * 0.19, 50, 104)
-    : model.dust.length > 0
-    ? clamp(minDim * 0.145, 36, 74)
-    : Math.round(36 * k)
+  const shellR = custom?.shellR ?? (
+    model.solo
+      ? clamp(minDim * (narrow ? 0.24 : 0.21), 54, 114)
+      : model.dust.length >= 24
+      ? clamp(minDim * (narrow ? 0.22 : 0.20), 54, 110)
+      : model.dust.length > 0
+      ? clamp(minDim * (narrow ? 0.175 : 0.16), 40, 82)
+      : Math.round(42 * k)
+  )
 
   scaleShellGeometry(model.shell, shellR)
 
-  const maxRx = Math.max(shellR + 46, width * (narrow ? 0.405 : 0.42))
-  const maxRy = Math.max(shellR + 46, height * (narrow ? 0.39 : 0.4))
-  const rx = narrow ? maxRx : Math.min(maxRx, maxRy * 1.48)
-  const ry = maxRy
+  const targetR = model.hasSubLeads
+    ? shellR + clamp(minDim * 0.19, 60, 102)
+    : shellR + clamp(minDim * 0.135, 40, 72)
+  const boundX = Math.max(shellR + 34, width * 0.43 - 10)
+  const boundY = Math.max(shellR + 34, height * 0.41 - 10)
+  const rx = custom?.rx ?? Math.min(boundX, targetR * (narrow ? 1.02 : 1.12))
+  const ry = custom?.ry ?? Math.min(boundY, targetR * (narrow ? 1.08 : 0.98))
 
   model.lead.x = cx
   model.lead.y = cy
@@ -772,6 +852,7 @@ export function layoutNeuralScene(model: NeuralModel, viewport: NeuralViewport, 
     orbitVel: sameSession ? prev!.orbitVel : 0,
     corePulse: sameSession ? prev!.corePulse : 0,
     merges: sameSession ? prev!.merges : [],
+    emerges: sameSession ? prev!.emerges : [],
   }
 
   updateNeuralOrbits(state, STILL_T, false)
@@ -816,6 +897,7 @@ export function detectSettledTransitions(
 ): void {
   if (!prevState || prevState.model.sessionId !== nextState.model.sessionId || !animated) {
     nextState.merges = []
+    nextState.emerges = []
     return
   }
   const nextShellVerts = nextState.model.shell.verts
@@ -845,7 +927,7 @@ export function detectSettledTransitions(
     if (!nextState.model.shell.spokes.includes(node)) nextState.model.shell.spokes.push(node)
   }
 
-  // Re-bind already in-flight merges to the freshly constructed model nodes
+  // Re-bind already in-flight merges to freshly constructed shell vertices
   for (let i = nextState.merges.length - 1; i >= 0; i--) {
     const m = nextState.merges[i]
     const nextNode = nextState.model.byId.get(m.id)
@@ -856,6 +938,19 @@ export function detectSettledTransitions(
     attachToShell(m, nextNode, m.vert.vx, m.vert.vy, m.vert.vz)
   }
 
+  // Re-bind already in-flight emerges to freshly constructed outer live nodes
+  for (let i = nextState.emerges.length - 1; i >= 0; i--) {
+    const em = nextState.emerges[i]
+    const nextNode = nextState.model.byId.get(em.id)
+    if (!nextNode || nextNode.kind === 'dust' || nextNode.kind === 'lead') {
+      nextState.emerges.splice(i, 1)
+      continue
+    }
+    em.node = nextNode
+    em.color = statusColor(nextNode.status)
+  }
+
+  // Outer active/waiting/sent -> 3D shell fold (including settled AND failed workers)
   for (const prevNode of prevState.model.live) {
     if (prevNode.kind === 'lead') continue
     if (!isMovingStatus(prevNode.status) && prevNode.status !== 'sent') continue
@@ -863,9 +958,9 @@ export function detectSettledTransitions(
     if (!nextNode || nextNode.kind !== 'dust' || nextNode.merging) continue
     if (nextState.merges.some(m => m.id === prevNode.id)) continue
 
-    // Align new settled vertex near the incoming screen direction on the front hemisphere
+    // Align new shell vertex near the incoming screen direction on the front hemisphere
     const sx = prevNode.x || nextState.cx, sy = prevNode.y || nextState.cy
-    const ry = -(live ? T * 0.08 : STILL_T * 0.08)
+    const ry = -(live ? T * 0.24 : STILL_T * 0.08)
     const dx = sx - nextState.cx, dy = sy - nextState.cy, d = Math.hypot(dx, dy) || 1
     const wx = (dx / d) * 0.86, wy = (dy / d) * 0.86, wz = 0.51
     const cyR = Math.cos(-ry), syR = Math.sin(-ry)
@@ -878,12 +973,27 @@ export function detectSettledTransitions(
       startY: sy,
       startR: prevNode.r,
       startCol: statusColor(prevNode.status),
-      rtCol: nextNode.runtime ? RUNTIME_COLORS[nextNode.runtime] : NEURAL_PALETTE.settle,
+      rtCol: nextNode.status === 'failed' ? NEURAL_PALETTE.fail : nextNode.runtime ? RUNTIME_COLORS[nextNode.runtime] : NEURAL_PALETTE.settle,
       p: 0,
       newEdges: [],
     }
     attachToShell(m, nextNode, (wx * cyR + wz * syR) * sr, wy * sr, (-wx * syR + wz * cyR) * sr)
     nextState.merges.push(m)
+  }
+
+  // 3D shell (settled or failed) -> outer orbit re-emergence when resumed
+  for (const prevVert of prevState.model.dust) {
+    const nextNode = nextState.model.byId.get(prevVert.id)
+    if (!nextNode || nextNode.kind === 'dust' || nextNode.kind === 'lead') continue
+    if (nextState.emerges.some(em => em.id === prevVert.id)) continue
+    nextState.emerges.push({
+      id: nextNode.id,
+      node: nextNode,
+      startX: prevVert.x || nextState.cx,
+      startY: prevVert.y || nextState.cy,
+      color: statusColor(nextNode.status),
+      p: 0,
+    })
   }
 }
 
@@ -899,7 +1009,7 @@ export function stepNeuralSimulation(
     return
   }
   const braked = hoverId !== null || selectedId !== null
-  const targetVel = braked ? 0 : motion === 'low' ? 0.032 : 0.068
+  const targetVel = braked ? 0 : motion === 'low' ? 0.055 : 0.125
   state.orbitVel += (targetVel - state.orbitVel) * Math.min(1, dtSec * 6)
   state.orbitPhase += dtSec * state.orbitVel
   state.corePulse = Math.max(0, state.corePulse - dtSec * 1.6)
@@ -914,6 +1024,12 @@ export function stepNeuralSimulation(
       state.corePulse = Math.max(state.corePulse, 0.85)
       state.merges.splice(i, 1)
     }
+  }
+
+  for (let i = state.emerges.length - 1; i >= 0; i--) {
+    const em = state.emerges[i]
+    em.p += dtSec / EMERGE_DURATION_SEC
+    if (em.p >= 1) state.emerges.splice(i, 1)
   }
 }
 
@@ -1190,17 +1306,22 @@ export function paintNeuralBackdrop(
 
 function projectShell(state: NeuralRenderState, T: number, live: boolean): void {
   const { cx, cy, model: { shell } } = state
-  const ry = -(live ? T * 0.08 : STILL_T * 0.08)
-  const rx = 0.28, rz = -0.16
+  const ry = -(live ? T * 0.24 : STILL_T * 0.08)
+  const rx = 0.28 + (live ? Math.sin(T * 0.37) * 0.22 : 0)
+  const rz = -0.16 + (live ? Math.cos(T * 0.29) * 0.14 : 0)
   const cyR = Math.cos(ry), syR = Math.sin(ry)
   const cxR = Math.cos(rx), sxR = Math.sin(rx)
   const czR = Math.cos(rz), szR = Math.sin(rz)
 
   for (const v of shell.verts) {
-    const x1 = v.vx * cyR + v.vz * syR
-    const z1 = -v.vx * syR + v.vz * cyR
-    const y2 = v.vy * cxR - z1 * sxR
-    const z2 = v.vy * sxR + z1 * cxR
+    const wave = live
+      ? 1 + Math.sin(T * (1.8 + (v.order % 5) * 0.45) + v.ph * 2.1) * 0.065 + Math.cos(T * 3.1 + v.ux * 4.5 + v.uy * 3.2) * 0.035
+      : 1
+    const vx = v.vx * wave, vy = v.vy * wave, vz = v.vz * wave
+    const x1 = vx * cyR + vz * syR
+    const z1 = -vx * syR + vz * cyR
+    const y2 = vy * cxR - z1 * sxR
+    const z2 = vy * sxR + z1 * cxR
     const x3 = x1 * czR - y2 * szR
     const y3 = x1 * szR + y2 * czR
     const persp = 1 + z2 / Math.max(1, shell.r * 5.5)
@@ -1229,6 +1350,28 @@ function lineage(model: NeuralModel, focusId: string | null): Set<string> | null
   return set
 }
 
+function projectMotePoint(
+  cx: number,
+  cy: number,
+  shellR: number,
+  m: NeuralShellMote,
+  ang: number,
+): [number, number, number] {
+  const rad = shellR * m.rF
+  const px = rad * Math.cos(ang), pz = rad * Math.sin(ang)
+  const cyR = Math.cos(m.tiltY), syR = Math.sin(m.tiltY)
+  const cxR = Math.cos(m.tiltX), sxR = Math.sin(m.tiltX)
+  const czR = Math.cos(m.tiltZ), szR = Math.sin(m.tiltZ)
+  const x1 = px * cyR + pz * syR
+  const z1 = -px * syR + pz * cyR
+  const y2 = -z1 * sxR
+  const z2 = z1 * cxR
+  const x3 = x1 * czR - y2 * szR
+  const y3 = x1 * szR + y2 * czR
+  const persp = 1 + z2 / Math.max(1, shellR * 5.5)
+  return [cx + x3 * persp, cy + y3 * persp, z2 / Math.max(1, shellR)]
+}
+
 function renderShell(
   ctx: CanvasRenderingContext2D,
   state: NeuralRenderState,
@@ -1238,24 +1381,35 @@ function renderShell(
   fam: Set<string> | null,
   focusId: string | null,
   dpr: number,
+  sysDim = 1,
 ): void {
   const { cx, cy, k, model } = state
   const { lead, shell } = model
   const focusNode = focusId ? model.byId.get(focusId) : null
-  const shellDim = fam && (!focusNode || focusNode.kind !== 'dust') && focusId !== lead.id ? 0.25 : 1
+  const shellDim = (fam && (!focusNode || focusNode.kind !== 'dust') && focusId !== lead.id ? 0.25 : 1) * sysDim
 
   ctx.globalCompositeOperation = 'lighter'
-  for (const [tilt, sq, alpha] of [[-0.25, 0.36, 0.08], [0.52, 0.42, 0.06], [1.28, 0.32, 0.055]] as const) {
+  // 4 counter-rotating gyroscopic energy arcs around the 3D shell
+  const gyros = [
+    [-0.25, 0.36, 0.12, 0.22, 0.98, false],
+    [0.52, 0.42, 0.09, -0.31, 1.04, true],
+    [1.28, 0.32, 0.085, 0.41, 0.94, false],
+    [-0.95, 0.39, 0.075, -0.19, 1.07, true],
+  ] as const
+  for (const [tilt, sq, alpha, spin, radF, dashed] of gyros) {
+    const breath = live ? 1 + 0.04 * Math.sin(T * 1.4 + tilt * 3) : 1
     ctx.save()
     ctx.translate(cx, cy)
-    ctx.rotate(tilt)
+    ctx.rotate(tilt + (live ? T * spin : 0))
     ctx.scale(1, sq)
-    ctx.strokeStyle = NEURAL_PALETTE.ivory
+    ctx.strokeStyle = dashed ? mixHex(NEURAL_PALETTE.ivory, NEURAL_PALETTE.run, 0.35) : NEURAL_PALETTE.ivory
     ctx.lineWidth = 0.65
+    if (dashed) ctx.setLineDash([4, 6])
     ctx.globalAlpha = alpha * shellDim
     ctx.beginPath()
-    ctx.arc(0, 0, shell.r * 1.02, 0, TAU)
+    ctx.arc(0, 0, shell.r * radF * breath, 0, TAU)
     ctx.stroke()
+    if (dashed) ctx.setLineDash([])
     ctx.restore()
   }
 
@@ -1269,7 +1423,7 @@ function renderShell(
     const hitFoc = focusId && (e.a.id === focusId || e.b.id === focusId)
     ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : e.a.color
     ctx.lineWidth = hitFoc ? 1.1 : 0.6
-    ctx.globalAlpha = (hitFoc ? 0.65 : 0.05 + depth * 0.12) * (hitFoc ? 1 : shellDim)
+    ctx.globalAlpha = (hitFoc ? 0.65 : 0.06 + depth * 0.13) * (hitFoc ? sysDim : shellDim)
     ctx.beginPath()
     ctx.moveTo(e.a.x, e.a.y)
     ctx.lineTo(e.b.x, e.b.y)
@@ -1281,11 +1435,33 @@ function renderShell(
     const hitFoc = focusId && v.id === focusId
     ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : mixHex(NEURAL_PALETTE.lead, v.color, 0.45)
     ctx.lineWidth = hitFoc ? 1.0 : 0.55
-    ctx.globalAlpha = (hitFoc ? 0.7 : 0.09) * (hitFoc ? 1 : shellDim)
+    ctx.globalAlpha = (hitFoc ? 0.7 : 0.09) * (hitFoc ? sysDim : shellDim)
     ctx.beginPath()
     ctx.moveTo(cx, cy)
     ctx.lineTo(v.x, v.y)
     ctx.stroke()
+  }
+
+  // Flickering cross-hemisphere internal neural chords when live
+  if (live) {
+    for (const ch of shell.chords) {
+      if (ch.a.merging || ch.b.merging) continue
+      const burst = Math.pow(Math.max(0, Math.sin(T * ch.spd + ch.ph)), 5)
+      if (burst <= 0.08) continue
+      ctx.strokeStyle = ch.col
+      ctx.lineWidth = 0.65
+      ctx.globalAlpha = burst * 0.34 * shellDim
+      ctx.beginPath()
+      ctx.moveTo(ch.a.x, ch.a.y)
+      ctx.lineTo(ch.b.x, ch.b.y)
+      ctx.stroke()
+      if (rich && burst > 0.35) {
+        const spT = ((T * ch.spd * 0.45 + ch.ph) % 1 + 1) % 1
+        const sx = ch.a.x + (ch.b.x - ch.a.x) * spT
+        const sy = ch.a.y + (ch.b.y - ch.a.y) * spT
+        blit(ctx, pinS(ch.col, dpr), sx, sy, 8 * k, burst * 0.85 * shellDim)
+      }
+    }
   }
 
   // Radiant weightless Lead core (ZERO opaque spheres)
@@ -1295,17 +1471,17 @@ function renderShell(
       mergePulse = Math.max(mergePulse, Math.sin(clamp((m.p - 0.76) / 0.24, 0, 1) * Math.PI) * 0.9)
     }
   }
-  const leadDim = !fam ? 1 : fam.has(lead.id) ? 1 : 0.24
-  const br = live ? Math.sin(T * 1.1) : 0.35
-  const lc = (lead.status === 'idle' ? 0.62 : 0.92) + mergePulse * 0.28
-  const glowScale = 1 + 0.05 * br + mergePulse * 0.22
-  blit(ctx, glowS(NEURAL_PALETTE.lead, dpr), cx, cy, (model.solo ? 156 : 114) * k * glowScale, Math.min(1, 0.42 * lc * leadDim))
+  const leadDim = (!fam ? 1 : fam.has(lead.id) ? 1 : 0.24) * sysDim
+  const br = live ? Math.sin(T * 1.4) : 0.35
+  const lc = (lead.status === 'idle' ? 0.62 : 0.96) + mergePulse * 0.28
+  const glowScale = 1 + 0.06 * br + mergePulse * 0.22
+  blit(ctx, glowS(NEURAL_PALETTE.lead, dpr), cx, cy, (model.solo ? 156 : 114) * k * glowScale, Math.min(1, 0.44 * lc * leadDim))
 
   ctx.save()
   ctx.translate(cx, cy)
-  ctx.rotate(live ? T * 0.045 : 0.35)
-  const raySize = (model.solo ? 132 : 94) * k * (1 + 0.04 * br + mergePulse * 0.18)
-  ctx.globalAlpha = Math.min(1, 0.68 * lc * leadDim)
+  ctx.rotate(live ? T * 0.14 : 0.35)
+  const raySize = (model.solo ? 132 : 94) * k * (1 + 0.05 * br + mergePulse * 0.18)
+  ctx.globalAlpha = Math.min(1, 0.7 * lc * leadDim)
   ctx.drawImage(rayS(dpr).c, -raySize / 2, -raySize / 2, raySize, raySize)
   ctx.restore()
 
@@ -1321,17 +1497,17 @@ function renderShell(
   ctx.globalCompositeOperation = 'lighter'
   ctx.strokeStyle = lcAccent
   ctx.lineWidth = 1.0
-  ctx.globalAlpha = 0.68 * leadDim
+  ctx.globalAlpha = 0.72 * leadDim
   ctx.beginPath()
   ctx.arc(cx, cy, 10.5 * k, 0, TAU)
   ctx.stroke()
 
   ctx.save()
   ctx.translate(cx, cy)
-  ctx.rotate(live ? -T * 0.18 : 0.4)
+  ctx.rotate(live ? -T * 0.32 : 0.4)
   ctx.strokeStyle = NEURAL_PALETTE.lead
   ctx.lineWidth = 0.75
-  ctx.globalAlpha = 0.38 * leadDim
+  ctx.globalAlpha = 0.42 * leadDim
   ctx.setLineDash([3, 5])
   ctx.beginPath()
   ctx.arc(0, 0, 17 * k, 0, TAU)
@@ -1354,8 +1530,8 @@ function renderShell(
     const depth = clamp((az + 1) * 0.5, 0, 1)
     const hitFoc = focusId && (e.a.id === focusId || e.b.id === focusId)
     ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : mixHex(e.a.color, e.b.color, 0.5)
-    ctx.lineWidth = hitFoc ? 1.15 : 0.68
-    ctx.globalAlpha = (hitFoc ? 0.82 : 0.12 + depth * 0.22) * (hitFoc ? 1 : shellDim)
+    ctx.lineWidth = hitFoc ? 1.15 : 0.7
+    ctx.globalAlpha = (hitFoc ? 0.85 : 0.14 + depth * 0.24) * (hitFoc ? sysDim : shellDim)
     ctx.beginPath()
     ctx.moveTo(e.a.x, e.a.y)
     ctx.lineTo(e.b.x, e.b.y)
@@ -1366,11 +1542,67 @@ function renderShell(
     const hitFoc = focusId && v.id === focusId
     ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : mixHex(NEURAL_PALETTE.lead, v.color, 0.4)
     ctx.lineWidth = hitFoc ? 1.1 : 0.6
-    ctx.globalAlpha = (hitFoc ? 0.85 : 0.14) * (hitFoc ? 1 : shellDim)
+    ctx.globalAlpha = (hitFoc ? 0.85 : 0.15) * (hitFoc ? sysDim : shellDim)
     ctx.beginPath()
     ctx.moveTo(cx, cy)
     ctx.lineTo(v.x, v.y)
     ctx.stroke()
+  }
+
+  // Zipping 3D edge & spoke synaptic signal sparks + skimming micro-motes when live
+  if (live && shell.edges.length) {
+    const maxEdgeSparks = rich ? 18 : 8
+    const eStride = Math.max(1, Math.floor(shell.edges.length / maxEdgeSparks))
+    for (let i = 0; i < shell.edges.length; i += eStride) {
+      const e = shell.edges[i]
+      if (e.mergeRef || e.a.merging || e.b.merging) continue
+      const speed = 0.95 + (i % 5) * 0.28
+      const ph = ((T * speed + i * 0.37) % 1 + 1) % 1
+      const tPos = i % 2 === 0 ? ph : 1 - ph
+      const tTail = i % 2 === 0 ? Math.max(0, tPos - 0.32) : Math.min(1, tPos + 0.32)
+      const hx = e.a.x + (e.b.x - e.a.x) * tPos
+      const hy = e.a.y + (e.b.y - e.a.y) * tPos
+      const tx = e.a.x + (e.b.x - e.a.x) * tTail
+      const ty = e.a.y + (e.b.y - e.a.y) * tTail
+      const az = (e.a.z + e.b.z) * 0.5
+      const depthAlpha = 0.25 + clamp((az + 1) * 0.5, 0, 1) * 0.65
+      ctx.strokeStyle = e.a.color
+      ctx.lineWidth = 1.15 * k
+      ctx.globalAlpha = depthAlpha * 0.72 * shellDim
+      ctx.beginPath()
+      ctx.moveTo(tx, ty)
+      ctx.lineTo(hx, hy)
+      ctx.stroke()
+      blit(ctx, pinS(e.a.color, dpr), hx, hy, 8.5 * k, depthAlpha * 0.95 * shellDim)
+    }
+
+    const maxSpokeSparks = rich ? 8 : 4
+    const sStride = Math.max(1, Math.floor(shell.spokes.length / maxSpokeSparks))
+    for (let i = 0; i < shell.spokes.length; i += sStride) {
+      const v = shell.spokes[i]
+      if (v.merging) continue
+      const ph = ((T * (1.1 + (i % 3) * 0.3) + v.ph) % 1 + 1) % 1
+      const tPos = i % 2 === 0 ? ph : 1 - ph
+      const sx = cx + (v.x - cx) * tPos
+      const sy = cy + (v.y - cy) * tPos
+      const sCol = i % 2 === 0 ? NEURAL_PALETTE.lead : v.color
+      blit(ctx, pinS(sCol, dpr), sx, sy, 9 * k, 0.78 * shellDim)
+    }
+
+    for (const m of shell.motes) {
+      const ang = T * m.spd + m.ph
+      const [mx, my, mz] = projectMotePoint(cx, cy, shell.r, m, ang)
+      const [px, py] = projectMotePoint(cx, cy, shell.r, m, ang - (m.spd > 0 ? 0.16 : -0.16))
+      const depthAlpha = 0.24 + clamp((mz + 1) * 0.5, 0, 1) * 0.68
+      ctx.strokeStyle = m.col
+      ctx.lineWidth = 0.85 * k
+      ctx.globalAlpha = depthAlpha * 0.55 * shellDim
+      ctx.beginPath()
+      ctx.moveTo(px, py)
+      ctx.lineTo(mx, my)
+      ctx.stroke()
+      blit(ctx, pinS(m.col, dpr), mx, my, (6.5 + depthAlpha * 2.5) * k, depthAlpha * 0.9 * shellDim)
+    }
   }
 
   const sortedVerts = [...shell.verts].sort((a, b) => a.z - b.z)
@@ -1378,25 +1610,56 @@ function renderShell(
     if (v.merging && (v.mergeRef?.p ?? 0) < 0.74) continue
     const depth = clamp((v.z + 1) * 0.5, 0, 1)
     const hitFoc = focusId && v.id === focusId
-    let alpha = (0.32 + depth * 0.62) * (hitFoc ? 1 : shellDim)
-    if (v.tw && live && rich) alpha *= 0.72 + 0.28 * Math.sin(T * v.tw + v.ph)
+    const isFail = !v.decorative && v.status === 'failed'
+    let alpha = (0.34 + depth * 0.62) * (hitFoc ? sysDim : shellDim)
+    const twWave = v.tw && live && rich ? Math.sin(T * v.tw * 1.4 + v.ph) : 0
+    if (v.tw && live && rich) alpha *= 0.72 + 0.28 * twWave
     const ps = (9 + depth * 6) * (v.decorative ? 0.82 : 1) * (hitFoc ? 1.45 : 1) * k
     blit(ctx, pinS(v.color, dpr), v.x, v.y, ps, clamp(alpha, 0, 1))
     ctx.globalCompositeOperation = 'source-over'
     ctx.globalAlpha = clamp(alpha * 0.95, 0, 1)
-    ctx.fillStyle = hitFoc ? '#ffffff' : mixHex(v.color, '#ffffff', 0.55)
+    ctx.fillStyle = hitFoc ? '#ffffff' : isFail ? NEURAL_PALETTE.fail : mixHex(v.color, '#ffffff', 0.55)
     ctx.beginPath()
     ctx.arc(v.x, v.y, (1.1 + depth * 1.1) * (hitFoc ? 1.4 : 1) * k, 0, TAU)
     ctx.fill()
     ctx.globalCompositeOperation = 'lighter'
+
+    if (rich && live && v.z > 0.1 && twWave > 0.84) {
+      const fPulse = (twWave - 0.84) / 0.16
+      ctx.strokeStyle = mixHex(v.color, '#ffffff', 0.4)
+      ctx.lineWidth = 0.8
+      ctx.globalAlpha = 0.55 * (1 - fPulse) * sysDim
+      ctx.beginPath()
+      ctx.arc(v.x, v.y, (3.2 + fPulse * 5.2) * k, 0, TAU)
+      ctx.stroke()
+    }
+
+    if (isFail) {
+      const arm = 2.8 * k
+      ctx.strokeStyle = NEURAL_PALETTE.fail
+      ctx.lineWidth = 0.95 * k
+      ctx.globalAlpha = (0.55 + depth * 0.35) * (hitFoc ? sysDim : shellDim)
+      ctx.beginPath()
+      ctx.moveTo(v.x - arm, v.y - arm)
+      ctx.lineTo(v.x + arm, v.y + arm)
+      ctx.moveTo(v.x + arm, v.y - arm)
+      ctx.lineTo(v.x - arm, v.y + arm)
+      ctx.stroke()
+      ctx.lineWidth = 0.75 * k
+      ctx.globalAlpha = (0.35 + depth * 0.25) * (hitFoc ? sysDim : shellDim)
+      ctx.beginPath()
+      ctx.arc(v.x, v.y, 4.5 * k, 0, TAU)
+      ctx.stroke()
+    }
+
     if (hitFoc) {
-      ctx.strokeStyle = NEURAL_PALETTE.lead
+      ctx.strokeStyle = isFail ? NEURAL_PALETTE.fail : NEURAL_PALETTE.lead
       ctx.lineWidth = 1.1
-      ctx.globalAlpha = 0.92
+      ctx.globalAlpha = 0.92 * sysDim
       ctx.beginPath()
       ctx.arc(v.x, v.y, 7.5 * k, 0, TAU)
       ctx.stroke()
-      ctx.globalAlpha = 0.65
+      ctx.globalAlpha = 0.65 * sysDim
       ctx.beginPath()
       ctx.moveTo(cx, cy)
       ctx.lineTo(v.x, v.y)
@@ -1472,7 +1735,7 @@ function drawStreak(
   blit(ctx, pinS(color, dpr), pts[0][0], pts[0][1], 12 * widthScale, alpha)
 }
 
-function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T: number, dpr: number): void {
+function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T: number, dpr: number, sysDim = 1): void {
   if (!state.merges.length) return
   const { cx, cy, k } = state
   for (const m of state.merges) {
@@ -1484,7 +1747,7 @@ function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T
       const rq = p / 0.26
       ctx.strokeStyle = m.startCol
       ctx.lineWidth = 1.15
-      ctx.globalAlpha = 0.72 * (1 - rq)
+      ctx.globalAlpha = 0.72 * (1 - rq) * sysDim
       ctx.beginPath()
       ctx.arc(m.startX, m.startY, m.startR + rq * 24 * k, 0, TAU)
       ctx.stroke()
@@ -1506,7 +1769,7 @@ function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T
       ctx.globalCompositeOperation = 'lighter'
       ctx.strokeStyle = curCol
       ctx.lineWidth = 0.65
-      ctx.globalAlpha = 0.18 * (1 - Math.abs(u * 2 - 1) * 0.5)
+      ctx.globalAlpha = 0.18 * (1 - Math.abs(u * 2 - 1) * 0.5) * sysDim
       ctx.beginPath()
       ctx.moveTo(m.startX, m.startY)
       ctx.quadraticCurveTo(mx, my, v.x, v.y)
@@ -1519,7 +1782,7 @@ function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T
       for (let i = 0; i < segs; i++) {
         const f = 1 - i / segs
         ctx.strokeStyle = curCol
-        ctx.globalAlpha = 0.24 * f * f
+        ctx.globalAlpha = 0.24 * f * f * sysDim
         ctx.lineWidth = (3.4 * f + 0.6) * k
         ctx.beginPath()
         ctx.moveTo(pts[i][0], pts[i][1])
@@ -1527,7 +1790,7 @@ function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T
         ctx.stroke()
 
         ctx.strokeStyle = mixHex(curCol, '#ffffff', f * 0.55)
-        ctx.globalAlpha = 0.85 * f * f
+        ctx.globalAlpha = 0.85 * f * f * sysDim
         ctx.lineWidth = (1.5 * f + 0.4) * k
         ctx.beginPath()
         ctx.moveTo(pts[i][0], pts[i][1])
@@ -1536,23 +1799,23 @@ function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T
       }
 
       const [hx0, hy0] = pts[0]
-      blit(ctx, glowS(curCol, dpr), hx0, hy0, 38 * k, 0.52)
-      blit(ctx, pinS(curCol, dpr), hx0, hy0, 18 * k, 0.98)
+      blit(ctx, glowS(curCol, dpr), hx0, hy0, 38 * k, 0.52 * sysDim)
+      blit(ctx, pinS(curCol, dpr), hx0, hy0, 18 * k, 0.98 * sysDim)
       for (let s = 1; s <= 5; s++) {
         const [sx, sy] = qxy(clamp(e - 0.035 * s, 0, 1))
         const jitter = (hash01(`${m.id}${s}${Math.floor(T * 10)}`) - 0.5) * 6 * k
-        blit(ctx, pinS(curCol, dpr), sx + nx * jitter, sy + ny * jitter, (8 - s) * k, 0.55 * (1 - s / 6))
+        blit(ctx, pinS(curCol, dpr), sx + nx * jitter, sy + ny * jitter, (8 - s) * k, 0.55 * (1 - s / 6) * sysDim)
       }
     }
 
     if (p >= 0.74) {
       const q = clamp((p - 0.74) / 0.26, 0, 1)
       ctx.globalCompositeOperation = 'lighter'
-      blit(ctx, glowS(m.rtCol, dpr), v.x, v.y, (28 + q * 24) * k, Math.sin(q * Math.PI) * 0.72)
+      blit(ctx, glowS(m.rtCol, dpr), v.x, v.y, (28 + q * 24) * k, Math.sin(q * Math.PI) * 0.72 * sysDim)
 
       ctx.strokeStyle = mixHex(m.rtCol, '#ffffff', 0.35)
       ctx.lineWidth = 1.1
-      ctx.globalAlpha = 0.85 * (1 - q)
+      ctx.globalAlpha = 0.85 * (1 - q) * sysDim
       ctx.beginPath()
       ctx.arc(v.x, v.y, (4 + q * 20) * k, 0, TAU)
       ctx.stroke()
@@ -1564,12 +1827,12 @@ function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T
         const ex = v.x + (nb.x - v.x) * zp, ey = v.y + (nb.y - v.y) * zp
         ctx.strokeStyle = mixHex(m.rtCol, '#ffffff', 0.3)
         ctx.lineWidth = 1.25
-        ctx.globalAlpha = 0.85 * (1 - q * 0.55)
+        ctx.globalAlpha = 0.85 * (1 - q * 0.55) * sysDim
         ctx.beginPath()
         ctx.moveTo(v.x, v.y)
         ctx.lineTo(ex, ey)
         ctx.stroke()
-        if (zp > 0.05 && zp < 0.98) blit(ctx, pinS(m.rtCol, dpr), ex, ey, 11 * k, 0.9)
+        if (zp > 0.05 && zp < 0.98) blit(ctx, pinS(m.rtCol, dpr), ex, ey, 11 * k, 0.9 * sysDim)
       }
 
       if (p >= 0.76 && p <= 0.98) {
@@ -1579,14 +1842,43 @@ function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T
         const iyTail = v.y + (cy - v.y) * Math.max(0, iq - 0.25)
         ctx.strokeStyle = NEURAL_PALETTE.lead
         ctx.lineWidth = 1.5
-        ctx.globalAlpha = 0.82 * Math.sin(iq * Math.PI)
+        ctx.globalAlpha = 0.82 * Math.sin(iq * Math.PI) * sysDim
         ctx.beginPath()
         ctx.moveTo(ixTail, iyTail)
         ctx.lineTo(ix, iy)
         ctx.stroke()
-        blit(ctx, pinS(NEURAL_PALETTE.lead, dpr), ix, iy, 15 * k, 0.95 * Math.sin(iq * Math.PI))
+        blit(ctx, pinS(NEURAL_PALETTE.lead, dpr), ix, iy, 15 * k, 0.95 * Math.sin(iq * Math.PI) * sysDim)
       }
     }
+  }
+}
+
+function renderEmerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, dpr: number, sysDim = 1): void {
+  if (!state.emerges.length) return
+  const { k } = state
+  ctx.globalCompositeOperation = 'lighter'
+  for (const em of state.emerges) {
+    const p = clamp(em.p, 0, 1)
+    if (p < 0.45) {
+      const rq = p / 0.45
+      ctx.strokeStyle = em.color
+      ctx.lineWidth = 1.15
+      ctx.globalAlpha = 0.78 * (1 - rq) * sysDim
+      ctx.beginPath()
+      ctx.arc(em.startX, em.startY, (4 + rq * 22) * k, 0, TAU)
+      ctx.stroke()
+    }
+    const tailQ = clamp(p - 0.16, 0, 1)
+    const tx = em.startX + (em.node.x - em.startX) * tailQ
+    const ty = em.startY + (em.node.y - em.startY) * tailQ
+    ctx.strokeStyle = mixHex(em.color, '#ffffff', 0.3)
+    ctx.lineWidth = 1.5 * k
+    ctx.globalAlpha = (1 - p * 0.75) * 0.72 * sysDim
+    ctx.beginPath()
+    ctx.moveTo(tx, ty)
+    ctx.lineTo(em.node.x, em.node.y)
+    ctx.stroke()
+    blit(ctx, glowS(em.color, dpr), em.node.x, em.node.y, 44 * k, (1 - p * 0.5) * 0.5 * sysDim)
   }
 }
 
@@ -1684,18 +1976,45 @@ export function renderNeuralFrame(
   hoverId: string | null,
   selectedId: string | null,
   dpr: number,
+  opts?: { sysDim?: number },
 ): PlacedPill[] {
+  const sysDim = opts?.sysDim ?? 1
   const live = motion !== 'still'
   const rich = motion === 'full'
   const T = live ? time : STILL_T
   const focusId = hoverId ?? selectedId
   const fam = lineage(state.model, focusId)
-  const dimN = (id: string) => (!fam ? 1 : fam.has(id) ? 1 : 0.16)
-  const dimL = (l: NeuralLink) => (!fam ? 1 : fam.has(l.id) && fam.has(l.p.id) ? 1.3 : 0.13)
+  const dimN = (id: string) => (!fam ? 1 : fam.has(id) ? 1 : 0.16) * sysDim
+  const dimL = (l: NeuralLink) => (!fam ? 1 : fam.has(l.id) && fam.has(l.p.id) ? 1.3 : 0.13) * sysDim
 
   updateNeuralOrbits(state, T, live)
+  if (state.emerges.length) {
+    const emergingIds = new Set<string>()
+    for (const em of state.emerges) {
+      const e = 1 - Math.pow(1 - clamp(em.p, 0, 1), 3)
+      const dx = em.node.x - em.startX, dy = em.node.y - em.startY, dist = Math.hypot(dx, dy) || 1
+      const arcOffset = Math.sin(e * Math.PI) * Math.min(28 * state.k, dist * 0.22)
+      em.node.x = em.startX + dx * e + (-dy / dist) * arcOffset
+      em.node.y = em.startY + dy * e + (dx / dist) * arcOffset
+      emergingIds.add(em.id)
+    }
+    for (const l of state.model.links) {
+      if (!emergingIds.has(l.n.id) && !emergingIds.has(l.p.id)) continue
+      const dx = l.n.x - l.p.x, dy = l.n.y - l.p.y, len = Math.hypot(dx, dy) || 1
+      const ux = dx / len, uy = dy / len
+      const pad0 = l.p.kind === 'lead' ? 13 * state.k : l.p.r + 3
+      const pad1 = l.n.r + 4
+      l.x0 = l.p.x + ux * pad0
+      l.y0 = l.p.y + uy * pad0
+      l.x1 = l.n.x - ux * pad1
+      l.y1 = l.n.y - uy * pad1
+      l.len = Math.hypot(l.x1 - l.x0, l.y1 - l.y0)
+      l.nx = -uy * l.side
+      l.ny = ux * l.side
+    }
+  }
   projectShell(state, T, live)
-  renderShell(ctx, state, T, live, rich, fam, focusId, dpr)
+  renderShell(ctx, state, T, live, rich, fam, focusId, dpr, sysDim)
 
   const { k, model } = state
 
@@ -1866,11 +2185,12 @@ export function renderNeuralFrame(
       const a = T * spd + ph0
       const sx = state.cx + model.shell.r * f * Math.cos(a)
       const sy = state.cy + model.shell.r * f * 0.45 * Math.sin(a)
-      blit(ctx, pinS(sc, dpr), sx, sy, 14 * k, 0.85)
+      blit(ctx, pinS(sc, dpr), sx, sy, 14 * k, 0.85 * sysDim)
     }
   }
 
-  renderMerges(ctx, state, T, dpr)
+  renderMerges(ctx, state, T, dpr, sysDim)
+  renderEmerges(ctx, state, dpr, sysDim)
 
   // Hover-only labels + Needs-You exception
   const visiblePills = computeVisibleLabels(state, focusId, dpr)
@@ -2163,6 +2483,381 @@ export function hitOverviewSession(cards: readonly OverviewSessionEntry[], x: nu
     if (x >= card.cellX && x <= card.cellX + card.cellW && y >= card.cellY && y <= card.cellY + card.cellH) {
       return card.sessionId
     }
+  }
+  return null
+}
+
+/* ------------------------------------------------------------ Seamless Live Working Cosmos ('Live' mode) */
+
+export interface LiveCosmosSystem {
+  sessionId: string
+  title: string
+  state: NeuralRenderState
+  budget: number
+  labelY: number
+  isFallbackIdle: boolean
+}
+
+export interface LiveCosmosState {
+  systems: LiveCosmosSystem[]
+  viewport: NeuralViewport
+  hasMotion: boolean
+  isFallbackIdle: boolean
+  totalWorking: number
+  totalNeedsYou: number
+}
+
+export interface LiveTarget {
+  sessionId: string
+  nodeId: string | null
+}
+
+function cosmosAnchors(count: number, width: number, height: number): [number, number][] {
+  const padX = 16
+  const padTop = 18
+  const padBot = 36
+  const usableW = Math.max(80, width - padX * 2)
+  const usableH = Math.max(80, height - padTop - padBot)
+  const portrait = height > width * 1.12
+
+  if (count <= 1) return [[width / 2, height / 2]]
+  if (count === 2) {
+    return portrait
+      ? [[width * 0.45, padTop + usableH * 0.25], [width * 0.55, padTop + usableH * 0.74]]
+      : [[padX + usableW * 0.27, padTop + usableH * 0.47], [padX + usableW * 0.73, padTop + usableH * 0.51]]
+  }
+  if (count === 3) {
+    return portrait
+      ? [[width * 0.44, padTop + usableH * 0.16], [width * 0.56, padTop + usableH * 0.49], [width * 0.44, padTop + usableH * 0.82]]
+      : [[width * 0.5, padTop + usableH * 0.27], [padX + usableW * 0.24, padTop + usableH * 0.70], [padX + usableW * 0.76, padTop + usableH * 0.70]]
+  }
+  if (count === 4) {
+    return portrait && width < 500
+      ? [
+          [width * 0.43, padTop + usableH * 0.12],
+          [width * 0.57, padTop + usableH * 0.37],
+          [width * 0.43, padTop + usableH * 0.62],
+          [width * 0.57, padTop + usableH * 0.87],
+        ]
+      : [
+          [padX + usableW * 0.26, padTop + usableH * 0.25],
+          [padX + usableW * 0.74, padTop + usableH * 0.29],
+          [padX + usableW * 0.26, padTop + usableH * 0.72],
+          [padX + usableW * 0.74, padTop + usableH * 0.76],
+        ]
+  }
+
+  const cols = width < 520 ? 2 : count <= 6 ? 3 : 4
+  const rows = Math.ceil(count / cols)
+  const cellW = usableW / cols
+  const cellH = usableH / rows
+  const out: [number, number][] = []
+  for (let i = 0; i < count; i++) {
+    const col = i % cols
+    const row = Math.floor(i / cols)
+    const rowCount = row === rows - 1 ? count - row * cols : cols
+    const rowStartX = padX + ((cols - rowCount) * cellW) / 2
+    const cx = rowStartX + (col + 0.5) * cellW
+    const stagger = (col % 2 === 1 ? 0.045 : -0.045) * cellH
+    const cy = padTop + (row + 0.48) * cellH + stagger
+    out.push([cx, cy])
+  }
+  return out
+}
+
+export function buildLiveCosmos(
+  sessions: readonly SessionInfo[],
+  teamSnapshots: Record<string, TeamSnapshot>,
+  viewport: NeuralViewport,
+  prevStatesMap: Map<string, NeuralRenderState>,
+  clock: number,
+  animated: boolean,
+): LiveCosmosState {
+  const entries = sessions
+    .map(s => {
+      const snap = teamSnapshots[s.id]
+      if (!snap) return null
+      const model = buildNeuralModel(snap)
+      return {
+        session: s,
+        snapshot: snap,
+        model,
+        updatedAt: snap.updatedAt ?? s.lastActivityTime ?? 0,
+      }
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+
+  const working = entries.filter(e => e.model.hasMotion)
+  working.sort((a, b) => {
+    const waitDiff = Number(b.model.counts.needsYou > 0) - Number(a.model.counts.needsYou > 0)
+    if (waitDiff !== 0) return waitDiff
+    const workDiff = (b.model.counts.working + b.model.counts.returning) - (a.model.counts.working + a.model.counts.returning)
+    if (workDiff !== 0) return workDiff
+    return b.updatedAt - a.updatedAt
+  })
+
+  const isFallbackIdle = working.length === 0
+  let chosen = working
+  if (isFallbackIdle && entries.length) {
+    const sorted = [...entries].sort((a, b) => b.updatedAt - a.updatedAt)
+    chosen = [sorted[0]]
+  }
+
+  const maxSystems = viewport.width < 520 ? 6 : 8
+  const slice = chosen.slice(0, maxSystems)
+  if (!slice.length) {
+    return { systems: [], viewport, hasMotion: false, isFallbackIdle, totalWorking: 0, totalNeedsYou: 0 }
+  }
+
+  if (slice.length === 1) {
+    const item = slice[0]
+    const prev = prevStatesMap.get(item.session.id) ?? null
+    const state = layoutNeuralScene(item.model, viewport, prev)
+    detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated)
+    prevStatesMap.set(item.session.id, state)
+    const labelY = clamp(state.cy + state.ry + 18, 28, viewport.height - 16)
+    const budget = Math.max(state.rx, state.ry)
+    return {
+      systems: [{ sessionId: item.session.id, title: item.model.title, state, budget, labelY, isFallbackIdle }],
+      viewport,
+      hasMotion: item.model.hasMotion,
+      isFallbackIdle,
+      totalWorking: item.model.counts.working,
+      totalNeedsYou: item.model.counts.needsYou,
+    }
+  }
+
+  const anchors = cosmosAnchors(slice.length, viewport.width, viewport.height)
+  const systems: LiveCosmosSystem[] = []
+  let totalWorking = 0
+  let totalNeedsYou = 0
+
+  for (let i = 0; i < slice.length; i++) {
+    const item = slice[i]
+    const [cx, cy] = anchors[i]
+    let minPairDist = Infinity
+    for (let j = 0; j < anchors.length; j++) {
+      if (i === j) continue
+      const d = Math.hypot(cx - anchors[j][0], cy - anchors[j][1])
+      if (d < minPairDist) minPairDist = d
+    }
+    const wallClear = Math.min(cx - 12, viewport.width - 12 - cx, cy - 12, viewport.height - 34 - cy)
+    const budget = Math.max(28, Math.min(wallClear, minPairDist * 0.45))
+    const k = clamp(budget / 135, 0.52, 0.96)
+    const shellR = clamp(budget * (item.model.solo ? 0.50 : item.model.dust.length >= 24 ? 0.50 : 0.42), 18, 86)
+    const rx = Math.min(budget * 0.94, shellR + Math.max(16, budget * 0.34))
+    const ry = Math.min(budget * 0.86, shellR + Math.max(14, budget * 0.30))
+
+    const prev = prevStatesMap.get(item.session.id) ?? null
+    const state = layoutNeuralScene(item.model, viewport, prev, { cx, cy, rx, ry, shellR, k })
+    detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated)
+    prevStatesMap.set(item.session.id, state)
+
+    const labelY = clamp(cy + ry + 15, cy + shellR + 14, viewport.height - 18)
+    totalWorking += item.model.counts.working
+    totalNeedsYou += item.model.counts.needsYou
+    systems.push({
+      sessionId: item.session.id,
+      title: item.model.title,
+      state,
+      budget,
+      labelY,
+      isFallbackIdle: false,
+    })
+  }
+
+  return {
+    systems,
+    viewport,
+    hasMotion: systems.some(s => s.state.model.hasMotion),
+    isFallbackIdle: false,
+    totalWorking,
+    totalNeedsYou,
+  }
+}
+
+export function stepLiveCosmos(
+  cosmos: LiveCosmosState,
+  dtSec: number,
+  motion: NeuralMotion,
+  hoverTarget: LiveTarget | null,
+  selectedTarget: LiveTarget | null,
+): void {
+  for (const sys of cosmos.systems) {
+    const hId = hoverTarget?.sessionId === sys.sessionId ? hoverTarget.nodeId : null
+    const sId = selectedTarget?.sessionId === sys.sessionId ? selectedTarget.nodeId : null
+    stepNeuralSimulation(sys.state, dtSec, motion, hId, sId)
+  }
+}
+
+/** Paint ONE seamless nebula/starfield backdrop behind all active systems onto an OFFSCREEN canvas. */
+export function paintLiveCosmosBackdrop(g: CanvasRenderingContext2D, cosmos: LiveCosmosState): void {
+  const { width, height } = cosmos.viewport
+  if (cosmos.systems.length === 1) {
+    const s = cosmos.systems[0].state
+    paintNeuralBackdrop(g, width, height, s.cx, s.cy, s.model.shell.r, s.rx, s.ry, s.model.solo, s.model.hasSubLeads, s.narrow)
+    return
+  }
+
+  const M = Math.max(width, height)
+  const bg = g.createLinearGradient(0, 0, 0, height)
+  bg.addColorStop(0, NEURAL_PALETTE.bgTop)
+  bg.addColorStop(0.55, NEURAL_PALETTE.bgMid)
+  bg.addColorStop(1, NEURAL_PALETTE.bgBot)
+  g.fillStyle = bg
+  g.fillRect(0, 0, width, height)
+
+  const step = 26
+  for (let y = 18; y < height - 10; y += step) {
+    for (let x = 18; x < width - 10; x += step) {
+      g.fillStyle = rgba('#ebe0c6', 0.028)
+      g.fillRect(x, y, 1, 1)
+    }
+  }
+
+  // Overlapping soft ambient nebula halos per working system (zero boxy cards!)
+  for (const sys of cosmos.systems) {
+    const { cx, cy, model, rx, ry, narrow } = sys.state
+    const ask = model.counts.needsYou > 0
+    const rad = Math.max(sys.budget * 1.35, 95)
+    const neb = g.createRadialGradient(cx, cy, 4, cx, cy, rad)
+    neb.addColorStop(0, rgba(ask ? NEURAL_PALETTE.ask : NEURAL_PALETTE.lead, 0.085))
+    neb.addColorStop(0.45, rgba(NEURAL_PALETTE.run, 0.032))
+    neb.addColorStop(1, 'rgba(0,0,0,0)')
+    g.fillStyle = neb
+    g.beginPath()
+    g.arc(cx, cy, rad, 0, TAU)
+    g.fill()
+
+    g.strokeStyle = rgba('#ebe0c6', 0.045)
+    g.lineWidth = 0.75
+    g.beginPath()
+    g.arc(cx, cy, model.shell.r * 1.15, 0, TAU)
+    g.stroke()
+
+    if (!model.solo) {
+      g.strokeStyle = rgba('#ebe0c6', 0.05)
+      g.setLineDash([2, 5])
+      g.beginPath()
+      for (let i = 0; i <= 60; i++) {
+        const [ox, oy] = orbitPoint(cx, cy, rx, ry, narrow, 0.97, (i / 60) * TAU)
+        if (i === 0) g.moveTo(ox, oy)
+        else g.lineTo(ox, oy)
+      }
+      g.closePath()
+      g.stroke()
+      g.setLineDash([])
+    }
+  }
+
+  const vg = g.createRadialGradient(width / 2, height / 2, M * 0.28, width / 2, height / 2, M * 0.85)
+  vg.addColorStop(0, 'rgba(0,0,0,0)')
+  vg.addColorStop(1, 'rgba(4,5,4,0.52)')
+  g.fillStyle = vg
+  g.fillRect(0, 0, width, height)
+}
+
+export function renderLiveCosmosFrame(
+  ctx: CanvasRenderingContext2D,
+  cosmos: LiveCosmosState,
+  time: number,
+  motion: NeuralMotion,
+  hoverTarget: LiveTarget | null,
+  selectedTarget: LiveTarget | null,
+  dpr: number,
+): { sessionId: string; pill: PlacedPill }[] {
+  const live = motion !== 'still'
+  const T = live ? time : STILL_T
+  const pills: { sessionId: string; pill: PlacedPill }[] = []
+
+  // Faint gossamer constellation bridges connecting adjacent active Leads seamlessly
+  if (cosmos.systems.length >= 2) {
+    ctx.globalCompositeOperation = 'lighter'
+    for (let i = 0; i < cosmos.systems.length - 1; i++) {
+      const a = cosmos.systems[i].state
+      const b = cosmos.systems[i + 1].state
+      const dx = b.cx - a.cx, dy = b.cy - a.cy, len = Math.hypot(dx, dy) || 1
+      const padA = a.model.shell.r * 1.05
+      const padB = b.model.shell.r * 1.05
+      if (len <= padA + padB) continue
+      const ux = dx / len, uy = dy / len
+      const x0 = a.cx + ux * padA, y0 = a.cy + uy * padA
+      const x1 = b.cx - ux * padB, y1 = b.cy - uy * padB
+      ctx.strokeStyle = NEURAL_PALETTE.call
+      ctx.lineWidth = 0.7
+      ctx.globalAlpha = 0.1
+      ctx.setLineDash([2, 7])
+      ctx.beginPath()
+      ctx.moveTo(x0, y0)
+      ctx.lineTo(x1, y1)
+      ctx.stroke()
+      ctx.setLineDash([])
+      if (live) {
+        const ph = ((T * 0.14 + i * 0.37) % 1 + 1) % 1
+        blit(ctx, pinS(NEURAL_PALETTE.call, dpr), x0 + (x1 - x0) * ph, y0 + (y1 - y0) * ph, 8, 0.35)
+      }
+    }
+  }
+
+  const focusSysId =
+    (hoverTarget?.nodeId ? hoverTarget.sessionId : null) ??
+    (selectedTarget?.nodeId ? selectedTarget.sessionId : null)
+
+  for (const sys of cosmos.systems) {
+    const sysDim = !focusSysId || focusSysId === sys.sessionId ? 1 : 0.42
+    const hId = hoverTarget?.sessionId === sys.sessionId ? hoverTarget.nodeId : null
+    const sId = selectedTarget?.sessionId === sys.sessionId ? selectedTarget.nodeId : null
+    const sysPills = renderNeuralFrame(ctx, sys.state, time, motion, hId, sId, dpr, { sysDim })
+    for (const pill of sysPills) pills.push({ sessionId: sys.sessionId, pill })
+
+    if (cosmos.systems.length >= 2) {
+      const maxLabelW = clamp(sys.budget * 1.85, 130, 260)
+      const fTitle = `600 11px ${SANS}`
+      const titleStr = fitText(sys.title, fTitle, maxLabelW)
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.font = fTitle
+      ctx.fillStyle = NEURAL_PALETTE.ivory
+      ctx.globalAlpha = 0.92 * sysDim
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'alphabetic'
+      ctx.fillText(titleStr, sys.state.cx, sys.labelY)
+
+      const c = sys.state.model.counts
+      const parts: string[] = []
+      if (c.needsYou) parts.push(`▲ ${c.needsYou} needs you`)
+      if (c.working) parts.push(`${c.working} working`)
+      if (c.returning) parts.push(`${c.returning} ret`)
+      if (c.failed) parts.push(`${c.failed} fail`)
+      if (c.settled) parts.push(`${c.settled} done`)
+      const sub = parts.length ? parts.join(' · ') : sys.state.model.hasMotion ? 'lead working' : 'idle'
+      ctx.font = `600 9px ${MONO}`
+      ctx.fillStyle = c.needsYou > 0 ? NEURAL_PALETTE.ask : c.working > 0 ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted
+      ctx.globalAlpha = 0.85 * sysDim
+      ctx.fillText(fitText(sub, ctx.font, maxLabelW), sys.state.cx, sys.labelY + 11)
+    }
+  }
+
+  ctx.globalAlpha = 1
+  ctx.textAlign = 'left'
+  return pills
+}
+
+export function hitLiveCosmos(
+  cosmos: LiveCosmosState,
+  x: number,
+  y: number,
+  pills: readonly { sessionId: string; pill: PlacedPill }[],
+): LiveTarget | null {
+  for (const sys of cosmos.systems) {
+    const sysPills = pills.filter(p => p.sessionId === sys.sessionId).map(p => p.pill)
+    const nodeId = hitNeuralNode(sys.state, x, y, sysPills)
+    if (nodeId) return { sessionId: sys.sessionId, nodeId }
+  }
+  for (const sys of cosmos.systems) {
+    const s = sys.state
+    const nx = (x - s.cx) / Math.max(1, s.rx + 16)
+    const ny = (y - s.cy) / Math.max(1, s.ry + 28)
+    if (nx * nx + ny * ny <= 1) return { sessionId: sys.sessionId, nodeId: null }
   }
   return null
 }
