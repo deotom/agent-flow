@@ -1,10 +1,10 @@
 'use client'
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { SessionInfo } from '@/lib/bridge-types'
 import type { SourceHealth, TeamAgentRow, TeamSnapshot, TeamTaskRow, TransportState } from '@/lib/team-types'
 import { LEGEND, STATUS_LABEL, ageLabel, buildTeamView, compareTeamTaskRecency, connectionView, deliverySteps, describeActivity, teamTitle, treeGuides, type AttentionItem, type TreeGuide, type ConnectionView, type TeamRow, type TeamScope, type TeamView } from '@/lib/team-model'
-import { buildMissionView, type MissionView } from '@/lib/mission-model'
+import { buildGraphView, buildMissionView, type MissionView } from '@/lib/mission-model'
 import { formatModelName } from '@/lib/utils'
 import type { AnimationMode } from '@/lib/viewer-preferences'
 import { FlowIcon } from '../flow-icon'
@@ -15,11 +15,13 @@ import { OfficeAvatarPortrait } from '../office/office-avatar-portrait'
 import { isDesktopAvatarHost, useOfficeAvatarArt } from '../office/use-office-avatar-art'
 import { useOfficeIdentities } from '../office/use-office-identities'
 import { DesktopMissionTree } from './desktop-mission-tree'
+import { DesktopMissionDag, useWideGraph } from './desktop-mission-dag'
 import { ATTENTION_NOTIFY_STORAGE_KEY, collectAttentionAlerts, createAttentionTracker, formatAttentionNotification, readAttentionNotifyEnabled, writeAttentionNotifyEnabled } from '@/lib/attention-notify'
 import { canNotifyDesktop, notifyDesktop } from '@/lib/desktop-actions'
 import '../office/office.css'
 import './team.css'
 import './desktop-mission-tree.css'
+import './desktop-mission-dag.css'
 
 export type TeamPane = 'board' | 'graph' | 'office'
 
@@ -38,7 +40,7 @@ interface TeamWorkspaceProps {
   pane: TeamPane
   onPane: (pane: TeamPane) => void
   viewerControls?: ReactNode
-  renderGraph: (selectedId: string | null, onSelect: (id: string | null) => void, hiddenIds: ReadonlySet<string>, mission: MissionView | undefined) => ReactNode
+  renderGraph: (selectedId: string | null, onSelect: (id: string | null) => void, hiddenIds: ReadonlySet<string>, mission: MissionView | undefined, live: boolean) => ReactNode
   /** Prompt bar shown under the board and the graph when the desktop app can send prompts. */
   promptBar?: ReactNode
 }
@@ -414,13 +416,23 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
     const open = new Set(expanded)
     const parents = new Map(snapshot.agents.map(agent => [agent.id, agent.parentId]))
     for (let id = selectedAgentId ? parents.get(selectedAgentId) : null; id && !open.has(id); id = parents.get(id)) open.add(id)
-    return buildMissionView(snapshot, visible, open) ?? undefined
-  }, [snapshot, hiddenIds, expanded, selectedAgentId])
+    // The Graph keeps results the lead has not read yet; the desktop Board keeps its own scope rule.
+    return (pane === 'graph' ? buildGraphView(snapshot, scope, open) : buildMissionView(snapshot, visible, open)) ?? undefined
+  }, [snapshot, hiddenIds, expanded, selectedAgentId, pane, scope])
   const select = (id: string | null) => {
     if (id && mission?.nodes.get(id)?.collapsed) setExpanded(previous => new Set(previous).add(id))
     setSelectedAgentId(id)
     if (selectedSessionId) selections.current.set(selectedSessionId, id)
   }
+  // Stable callbacks keep the memoized desktop graph from re-rendering on every clock tick.
+  const selectRef = useRef(select)
+  selectRef.current = select
+  const graphSelect = useCallback((id: string | null) => selectRef.current(id), [])
+  const graphSessionId = snapshot?.sessionId
+  const graphAppearance = useCallback((id: string) => {
+    const slot = graphSessionId === undefined ? undefined : identitySlots.get(officeKey(graphSessionId, id))
+    return slot === undefined ? undefined : officeAppearance(slot)
+  }, [identitySlots, graphSessionId])
   useLayoutEffect(() => {
     setExpanded(new Set())
     setSelectedAgentId(selectedSessionId ? selections.current.get(selectedSessionId) ?? null : null)
@@ -432,6 +444,9 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
   const dismiss = (id: string) => setDismissed(previous => new Set(previous).add(id))
   const statuses = office ? officeSnapshots.flatMap(team => team.agents.map(agent => agent.status)) : snapshot?.agents.map(agent => agent.status) ?? []
   const showGraph = pane === 'graph' && Boolean(snapshot)
+  // The desktop graph is a vertical tree in a narrow area and a left-to-right DAG in a wide one.
+  const [graphArea, wideGraph] = useWideGraph()
+  const DesktopGraph = wideGraph ? DesktopMissionDag : DesktopMissionTree
   const [attentionNotify, setAttentionNotify] = useState(readAttentionNotifyEnabled)
   const toggleAttentionNotify = () => {
     setAttentionNotify(previous => {
@@ -539,16 +554,18 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
 
       {!desktopPortraits && !office && view && <AttentionPanel items={view.attention} onOpen={select} onDismiss={dismiss} limit={widget ? 1 : 3} />}
 
-      <main className="jv-main" data-detail={selectedExists&&!office}>
+      <main className="jv-main" data-detail={selectedExists&&!office} ref={graphArea}>
         {office ? <OfficeView snapshots={officeSnapshots} scope={scope} identitySlots={desktopPortraits?identitySlots:undefined} selectedKey={officeSelection ? officeKey(officeSelection.sessionId, officeSelection.agentId) : null}
           onSelect={(sessionId, agentId) => setOfficeSelection(previous => previous?.sessionId === sessionId && previous.agentId === agentId ? null : { sessionId, agentId })}
           onOpenTeam={(sessionId, agentId) => { selections.current.set(sessionId, agentId); setSelectedAgentId(agentId); onSelectSession(sessionId); onPane('board') }}
           live={live} connection={connection} visible={visible} animationMode={animationMode} now={now}
-          attentionCueTick={attentionCueTick} attentionNotify={attentionNotify} onToggleAttentionNotify={toggleAttentionNotify} focusRevealTick={focusRevealTick} /> : showGraph ? <div className="jv-graph">{desktopPortraits&&mission?
-            <DesktopMissionTree mission={mission} selected={selectedAgentId} live={live} atlas={avatarArt} onSelect={select} appearanceFor={id=>{
-              const slot=identitySlots.get(officeKey(snapshot!.sessionId,id))
-              return slot===undefined?undefined:officeAppearance(slot)
-            }}/>:renderGraph(selectedAgentId, select, hiddenIds, mission)}</div> : (
+          attentionCueTick={attentionCueTick} attentionNotify={attentionNotify} onToggleAttentionNotify={toggleAttentionNotify} focusRevealTick={focusRevealTick} /> : showGraph ? <div className="jv-graph">{renderGraph(selectedAgentId, select, hiddenIds, mission, live)}</div>
+          : desktopPortraits && mission ? (
+          // Desktop Board: the delegation flow as agent cards (vertical tree, or a DAG when wide).
+          <div className="jv-graph af-desktop-board-flow">
+            <DesktopGraph mission={mission} selected={selectedAgentId} live={live} motion={animationMode} visible={visible} atlas={avatarArt} onSelect={graphSelect} appearanceFor={graphAppearance}/>
+          </div>
+        ) : (
           <div className="jv-board" ref={list} onScroll={event => { if (selectedSessionId) scrolls.current.set(selectedSessionId, event.currentTarget.scrollTop) }}>
             {view ? (
               <>

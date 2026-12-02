@@ -187,10 +187,12 @@ poll(): void {
         child_thread_id, status, started_at, completed_at, updated_at, driver, completion_delivery_state,
         json_object('title', json_extract(payload_json, '$.title'), 'model', json_extract(payload_json, '$.model'), 'role', json_extract(payload_json, '$.role'),
           'prompt', substr(json_extract(payload_json, '$.prompt'), 1, 2000), 'result', substr(json_extract(payload_json, '$.result'), 1, 2000),
-          'completionDelivery', json_object('observedByRunId', json_extract(payload_json, '$.completionDelivery.observedByRunId'))) AS payload_json
+          'completionDelivery', json_object('observedByRunId', json_extract(payload_json, '$.completionDelivery.observedByRunId'),
+            'deliveredAt', json_extract(payload_json, '$.completionDelivery.deliveredAt'))) AS payload_json
         FROM orchestration_v2_projection_subagents WHERE thread_id IN (${placeholders})`).all(...selected)
       const runs = db.prepare(`SELECT run_id, thread_id, ordinal, status, provider_thread_id, completed_at,
-        json_object('modelSelection', json_extract(payload_json, '$.modelSelection')) AS payload_json
+        json_object('modelSelection', json_extract(payload_json, '$.modelSelection'),
+          'startedAt', json_extract(payload_json, '$.startedAt')) AS payload_json
         FROM orchestration_v2_projection_runs WHERE thread_id IN (${placeholders})`).all(...selected)
       const providerThreads = db.prepare(`SELECT provider_thread_id, thread_id, provider, driver, updated_at,
         json_object('contextUsage', json_extract(payload_json, '$.contextUsage'),

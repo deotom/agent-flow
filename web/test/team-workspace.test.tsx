@@ -35,23 +35,26 @@ it('renders the selected graph in both widget and full workspace',()=>{
  }
 })
 
-it('renders readable Desktop hierarchy cards with explicit agent relationships instead of the fitted canvas',()=>{
+it('renders the Desktop Board as hierarchy cards and keeps the Graph pane for the constellation canvas',()=>{
  const previousDocument=Object.getOwnPropertyDescriptor(globalThis,'document')
  Object.defineProperty(globalThis,'document',{configurable:true,value:{documentElement:{dataset:{agentFlowHost:'desktop'}}}})
  try{
   const branch={...snapshot,agents:[...snapshot.agents,{...snapshot.agents[0],id:'worker',parentId:'lead',name:'Mira',role:'worker' as const,status:'running' as const}]}
-  const html=renderToStaticMarkup(<TeamWorkspace {...props} teamSnapshots={{s:branch}} widget pane="graph" />)
+  const graph=renderToStaticMarkup(<TeamWorkspace {...props} teamSnapshots={{s:branch}} widget pane="graph" />)
+  assert.match(graph,/data-testid="team-graph"/)
+  assert.doesNotMatch(graph,/aria-label="Team relationships"/)
+  const html=renderToStaticMarkup(<TeamWorkspace {...props} teamSnapshots={{s:branch}} widget pane="board" />)
   assert.doesNotMatch(html,/data-testid="team-graph"/)
   assert.match(html,/aria-label="Team relationships"/)
-  assert.match(html,/aria-label="Mira, Last known: Working, reports to Lead"/)
-  assert.match(html,/>Working<\/span>/)
+  assert.match(html,/aria-label="Mira, Last known: Running, reports to Lead"/)
+  assert.match(html,/>Running<\/span>/)
  }finally{
   if(previousDocument)Object.defineProperty(globalThis,'document',previousDocument)
   else Reflect.deleteProperty(globalThis,'document')
  }
 })
 
-it('renders a single Desktop navigation row and a compact actionable Board row', () => {
+it('renders a single Desktop navigation row and an actionable Board card', () => {
  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
  Object.defineProperty(globalThis, 'document', { configurable: true, value: { documentElement: { dataset: { agentFlowHost: 'desktop' } } } })
  try {
@@ -63,9 +66,9 @@ it('renders a single Desktop navigation row and a compact actionable Board row',
   assert.equal((html.match(/aria-label="View"/g) ?? []).length, 1)
   assert.match(html, /<nav class="af-desktop-views"/)
   assert.match(html, /aria-label="Workspace tools"/)
-  assert.match(html, /class="jv-row af-desktop-row"[^>]*data-status="waiting_approval"/)
-  assert.match(html, /<strong>Lead<\/strong><span>Fix build<\/span>/)
-  assert.match(html, /class="af-desktop-status"[^>]*>Needs you<\/span>/)
+  assert.match(html, /class="af-flow-card" data-flow-node="lead"[^>]*data-tone="waiting"/)
+  assert.match(html, /class="af-flow-status" data-tone="waiting">Needs you<\/span>/)
+  assert.match(html, /class="af-flow-alert"[\s\S]*>Jump</)
  } finally {
   if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument)
   else Reflect.deleteProperty(globalThis, 'document')

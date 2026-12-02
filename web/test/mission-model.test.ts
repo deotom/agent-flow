@@ -1,8 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildMissionView, missionActivity, missionStage } from '../lib/mission-model'
-import { createEmptyState } from '../hooks/simulation/types'
-import { missionPresentation } from '../lib/graph-presentation'
 import type { TeamAgentRow, TeamSnapshot, TeamTaskRow } from '../lib/team-types'
 
 const agent = (id: string, fields: Partial<TeamAgentRow> = {}): TeamAgentRow => ({
@@ -89,18 +87,6 @@ describe('mission layout and nested teams', () => {
     const view = buildMissionView(snapshot, new Set(['lead', 'deep']))!
     assert.ok(view.nodes.has('mid') && view.nodes.has('deep'))
     assert.ok(view.links.some(link => link.from === 'mid' && link.to === 'deep'))
-  })
-
-  it('pins canvas agents to mission positions and swaps edges for mission links', () => {
-    const view = buildMissionView(team([lead(), agent('w')]))!
-    const state = createEmptyState()
-    for (const id of ['lead', 'stray']) state.agents.set(id, { id, x: 999, y: 999, opacity: 1, scale: 1 } as never)
-    const presented = missionPresentation(state, view)
-    assert.deepEqual([...presented.agents.keys()].sort(), ['lead', 'w'])
-    assert.equal(presented.agents.get('w')!.name, 'w', 'A worker the simulation dropped is drawn from the snapshot')
-    assert.equal(presented.agents.get('w')!.x, view.nodes.get('w')!.x)
-    assert.deepEqual(presented.edges.map(edge => edge.id), ['mission:lead:w'])
-    assert.equal(presented.toolCalls.size, 0)
   })
 })
 

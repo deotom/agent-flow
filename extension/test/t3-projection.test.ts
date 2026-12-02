@@ -66,6 +66,46 @@ test('maps every documented delivery state without treating delivery as receipt'
   assert.equal(mapT3Delivery('disposed'), 'discarded')
   assert.equal(mapT3Delivery('future-state'), 'unknown')
 })
+
+test('requires a later actual parent run start to infer receipt and keeps graph and team delivery aligned', () => {
+  const data = fixture()
+  Object.assign(data.subagents[0], { completion_delivery_state: 'delivered', completed_at: '2026-11-06T01:02:00Z', updated_at: '2026-11-06T01:05:00Z' })
+  const assertDelivery = (delivery: string, stage: string) => {
+    const payload = projectT3Teams(data, null).find(t => t.session.id === 't3:lead')!.event.payload
+    assert.equal((payload.team as TeamSnapshot).tasks[0].delivery, delivery)
+    assert.equal((payload.delegations as T3Row[])[0].stage, stage)
+  }
+  // A child's own later run and a merely requested parent run prove nothing.
+  data.runs[1].payload_json = JSON.stringify({ startedAt: '2026-11-06T01:04:00Z' })
+  data.runs[0].payload_json = JSON.stringify({ requestedAt: '2026-11-06T01:04:00Z', startedAt: null })
+  assertDelivery('delivered', 'returned')
+  for (const startedAt of ['invalid', '2026-11-06T01:01:00Z', '2026-11-06T01:02:00Z']) {
+    data.runs[0].payload_json = JSON.stringify({ startedAt })
+    assertDelivery('delivered', 'returned')
+  }
+  data.runs[0].payload_json = JSON.stringify({ startedAt: '2026-11-06T01:03:00Z' })
+  assertDelivery('received', 'received')
+  // An explicit delivery timestamp outranks the older completion fallback.
+  data.subagents[0].payload_json = JSON.stringify({ completionDelivery: { deliveredAt: '2026-11-06T01:04:00Z' } })
+  assertDelivery('delivered', 'returned')
+  data.runs.push(row({ thread_id: 'lead', ordinal: 3 }, { startedAt: '2026-11-06T01:06:00Z' }))
+  assertDelivery('received', 'received')
+  data.runs = []
+  data.subagents[0].payload_json = '{}'
+  for (const state of ['observed', 'acknowledged']) {
+    data.subagents[0].completion_delivery_state = state
+    assertDelivery('received', 'received')
+  }
+  data.subagents[0].completion_delivery_state = 'delivered'
+  data.subagents[0].payload_json = JSON.stringify({ completionDelivery: { observedByRunId: 'explicit' } })
+  assertDelivery('received', 'received')
+  data.subagents[0].payload_json = '{}'
+  data.subagents[0].completed_at = null
+  data.runs.push(row({ thread_id: 'lead' }, { startedAt: '2026-11-06T01:06:00Z' }))
+  assertDelivery('received', 'received') // updated_at is the final timestamp fallback.
+  data.subagents[0].updated_at = null
+  assertDelivery('delivered', 'returned')
+})
 test('preserves nested native delegation and distinguishes delivered from observed results', () => {
   const data = fixture()
   data.subagents.push(row({ subagent_id: 'native', thread_id: 'lead', parent_node_id: 'worker-node', status: 'running', driver: 'claudeAgent' }, { title: 'Nested worker' }))

@@ -1,0 +1,15 @@
+/* Header strip and stage of the Graph tab's living constellation. */
+.af-mg { position: absolute; inset: 0; display: flex; flex-direction: column; background: #03070e; color: #eaf6ff; font-family: "Segoe UI", system-ui, sans-serif; }
+.af-mg-hud { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 7px 11px; background: #08121f; border-bottom: 1px solid rgba(95, 225, 255, 0.18); }
+.af-mg-head { flex: 1 1 200px; min-width: 0; }
+.af-mg-title { font-size: 13px; font-weight: 650; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.af-mg-pills { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; }
+.af-mg-pills li { padding: 1px 7px; border: 1px solid; border-radius: 999px; background: #0c1d30; font-size: 11px; font-weight: 650; line-height: 1.45; white-space: nowrap; }
+.af-mg-pills li[data-key="waiting"] { background: #ffb627; color: #1a1000 !important; border-color: #ffb627 !important; }
+/* Two classes and the element: the workspace resets every `.jv-root button`. */
+.af-mg-hud button.af-mg-jump { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 5px 10px; border: 1px solid rgba(255, 182, 39, 0.75); border-radius: 6px; background: rgba(255, 182, 39, 0.16); color: #ffd98a; font: 700 11.5px/1.2 "Segoe UI", system-ui, sans-serif; white-space: nowrap; cursor: pointer; }
+.af-mg-hud button.af-mg-jump:hover { background: rgba(255, 182, 39, 0.3); }
+.af-mg-hud button.af-mg-jump:focus-visible { outline: 2px solid #ffd98a; outline-offset: 2px; }
+.af-mg-jump-name { overflow: hidden; text-overflow: ellipsis; max-width: 190px; }
+.af-mg-stage { position: relative; flex: 1; min-height: 0; }
+.af-mg-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }

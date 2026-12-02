@@ -81,10 +81,10 @@ function backgroundActivities(provider: T3Row | undefined, payload = t3Payload):
   })
 }
 
-export function mapT3Delivery(stateValue: unknown, observedByRunId?: unknown): TeamDelivery {
+export function mapT3Delivery(stateValue: unknown, observedByRunId?: unknown, consumedByParent = false): TeamDelivery {
   const state = text(stateValue).toLowerCase()
   if (text(observedByRunId) || state === 'acknowledged' || state === 'observed') return 'received'
-  if (state === 'delivered') return 'delivered'
+  if (state === 'delivered') return consumedByParent ? 'received' : 'delivered'
   if (state === 'disposed') return 'discarded'
   if (['claimed', 'queued', 'pending'].includes(state)) return 'pending'
   if (!state) return 'none'
@@ -159,6 +159,22 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
     const payload = t3Payload(row)
     payloads.set(row, payload)
     return payload
+  }
+  // requestedAt includes queued/cancelled runs that never started. Only an
+  // actual run start on the delegating thread is evidence of consumption.
+  const latestStartByThread = new Map<string, number>()
+  for (const run of data.runs) {
+    const started = optionalTimestamp(payloadFor(run).startedAt)
+    const id = text(run.thread_id)
+    if (started !== null && started > (latestStartByThread.get(id) ?? -Infinity)) latestStartByThread.set(id, started)
+  }
+  const taskDelivery = (task: T3Row): TeamDelivery => {
+    const delivery = object(payloadFor(task).completionDelivery)
+    const delivered = optionalTimestamp(delivery.deliveredAt)
+      ?? optionalTimestamp(task.completed_at) ?? optionalTimestamp(task.updated_at)
+    const parentStarted = latestStartByThread.get(text(task.thread_id))
+    return mapT3Delivery(text(task.completion_delivery_state) || delivery.state, delivery.observedByRunId,
+      delivered !== null && parentStarted !== undefined && parentStarted > delivered)
   }
   const nodesById = new Map<unknown, T3Row>()
   for (const node of data.nodes ?? []) {
@@ -320,10 +336,9 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
         updatedAt: optionalTimestamp(task.updated_at), completedAt: optionalTimestamp(task.completed_at) })
     }
     const delegations = taskRows.map(task => {
-      const p = payloadFor(task), delivery = object(p.completionDelivery)
-      const deliveryState = text(task.completion_delivery_state) || text(delivery.state)
-      const stage = ['acknowledged', 'observed'].includes(deliveryState) || delivery.observedByRunId ? 'received'
-        : deliveryState === 'delivered' ? 'returned' : task.status === 'completed' ? 'completed'
+      const p = payloadFor(task), delivery = taskDelivery(task)
+      const stage = delivery === 'received' ? 'received'
+        : delivery === 'delivered' ? 'returned' : task.status === 'completed' ? 'completed'
         : task.status === 'failed' || task.status === 'cancelled' ? 'aborted' : 'working'
       return { id: `t3-delegation:${text(task.subagent_id)}`, child: nodeForThread.get(text(task.child_thread_id)) || nodeForThread.get(`task:${text(task.subagent_id)}`),
         parent: taskParent(task), name: text(p.title) || 'Subagent', model: text(p.model), task: text(p.prompt),
@@ -334,13 +349,13 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
     const session: SessionInfo = { id: `t3:${rootId}`, label: `T3 · ${text(root.title) || 'Untitled team'}`,
       status: active ? 'active' : 'completed', startTime: start, lastActivityTime: updated }
     const teamTasks: TeamTaskRow[] = taskRows.map(task => {
-      const p = payloadFor(task), delivery = object(p.completionDelivery), state = text(task.status)
+      const p = payloadFor(task), state = text(task.status)
       const childId = nodeForThread.get(text(task.child_thread_id)) || nodeForThread.get(`task:${text(task.subagent_id)}`)!
       const status: TeamTaskRow['status'] = terminalFailure.has(state) ? 'failed' : terminalCancelled.has(state) ? 'cancelled'
         : terminalSuccess.has(state) ? 'done' : 'working'
       return { id: `t3-delegation:${text(task.subagent_id)}`, childId, parentId: taskParent(task) ?? nodeForThread.get(text(task.thread_id))!,
         name: text(p.title) || 'Subagent', model: text(p.model) || null, taskRole: taskRole(p.role), task: capped(p.prompt), result: capped(p.result), status,
-        delivery: mapT3Delivery(text(task.completion_delivery_state) || delivery.state, delivery.observedByRunId),
+        delivery: taskDelivery(task),
         startedAt: optionalTimestamp(task.started_at), completedAt: optionalTimestamp(task.completed_at), updatedAt: optionalTimestamp(task.updated_at) }
     })
     const updatedCandidates = [root, ...members.map(([, row]) => row), ...taskRows,

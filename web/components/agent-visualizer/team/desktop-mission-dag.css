@@ -1,0 +1,44 @@
+/*
+ * Desktop Graph tab, wide layout: horizontal DAG. Tokens, banner, card tones, chips, comets and the motion /
+ * reduced-motion rules come from desktop-mission-tree.css; only the layout and compact sizing live here.
+ */
+.af-flow-scroll.af-dag { display: flex; flex-direction: column; }
+.af-dag .af-flow-alert { flex: none; left: 0; }
+
+/* One grid column per depth. min-content keeps every column reachable by scrolling when the team is deep. */
+.af-dag-canvas {
+  position: relative; flex: 1 0 auto; display: grid; column-gap: 44px; justify-content: center; align-content: center; align-items: center;
+  width: 100%; min-width: min-content; padding: 18px 18px 24px;
+}
+.af-dag-col { position: relative; z-index: 4; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+.af-dag-ports { position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 5; }
+.af-dag-port { width: 8px; height: 8px; margin: -4px 0 0 -4px; border-width: 2px; background: var(--af-bg); }
+.af-dag-comet { position: absolute; top: 0; left: 0; }
+.af-dag-comet[data-dim], .af-dag-port[data-dim] { opacity: .3; }
+
+/* Jump leaves room at the edges, and the target never lands under the sticky banner. */
+.af-dag [data-flow-node] { scroll-margin: 44px 18px 18px; }
+
+/* Compact card */
+.jv-root .af-flow-card.af-dag-card { gap: 6px; min-width: 0; padding: 7px 8px; }
+.af-dag-card .af-flow-top { gap: 8px; }
+.af-dag-card .af-flow-avatar, .af-dag-card .af-flow-initial { width: 22px; height: 22px; }
+.af-dag-card .af-flow-initial { font-size: 11px; }
+.af-dag-card .af-flow-rotor, .af-dag-card .af-flow-orbit { inset: -4px; }
+.af-dag-card .af-flow-avatar[data-fx=delegate]::before { inset: -4px; border-radius: 9px; }
+.af-dag-card .af-flow-head { align-items: flex-start; gap: 3px; }
+.af-dag-card .af-flow-name {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere;
+  font-size: 12px; line-height: 1.25;
+}
+.af-dag-card .af-flow-role { padding: 0 4px; font-size: 8.5px; line-height: 13px; }
+.af-dag-card .af-flow-doing { gap: 5px; min-width: 0; padding: 3px 6px; font-size: 10.5px; }
+.af-dag-card .af-flow-eq { gap: 1.5px; }
+.af-dag-card .af-flow-codebars { width: 20px; }
+
+/* Settled sub-team chip: the badge wraps under the name in a narrow column. */
+.jv-root .af-flow-chip.af-dag-chip { flex-wrap: wrap; gap: 4px 8px; min-width: 0; padding: 6px 8px; }
+.af-dag-chip .af-flow-chip-left { flex: 1 1 auto; max-width: 100%; }
+.af-dag-chip .af-flow-role { padding: 0 4px; font-size: 8.5px; line-height: 13px; }
+.af-dag-chip .af-flow-chip-badge { margin-left: auto; }

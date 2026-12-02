@@ -6,6 +6,7 @@ import { useVSCodeBridge } from "@/hooks/use-vscode-bridge"
 import { useSelectionState } from "@/hooks/use-selection-state"
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { AgentCanvas } from "./canvas"
+import { NeuralShellGraph } from "./canvas/neural-shell-graph"
 import { ControlBar } from "./control-bar"
 import { AgentDetailCard } from "./agent-detail-card"
 import { GlassContextMenu } from "./glass-context-menu"
@@ -48,10 +49,15 @@ export function AgentVisualizer({ desktopWidget = false }: { desktopWidget?: boo
   const [currentRoundOnly, setCurrentRoundOnly] = useState(true)
   const [showAllAgents, setShowAllAgents] = useState(false)
   // T3 team monitoring replaces the native layout only when the relay reads T3.
-  const teamMode = bridge.sourceHealth !== null || bridge.sessions.some(session => session.id.startsWith('t3:'))
+  const t3Sessions = useMemo(() => bridge.sessions.filter(session => session.id.startsWith('t3:')), [bridge.sessions])
+  const teamMode = bridge.sourceHealth !== null || t3Sessions.length > 0
   const [teamScope, setTeamScope] = useState<TeamScope>('active')
   const [teamPane, setTeamPane] = useState<TeamPane>(() => { try { return parseOfficePane(localStorage.getItem('agent-flow-team-pane')) } catch { return 'board' } })
   useEffect(() => { try { localStorage.setItem('agent-flow-team-pane', teamPane) } catch { /* Storage can be unavailable. */ } }, [teamPane])
+  // The team Graph draws straight from the T3 snapshot. The force simulation, with its own frame loop, only
+  // serves the native graph when no T3 team session or snapshot exists.
+  const teamSnapshot = bridge.selectedSessionId ? bridge.teamSnapshots[bridge.selectedSessionId] : undefined
+  const teamNeedsSimulation = teamPane === 'graph' && teamSnapshot === undefined && t3Sessions.length === 0
   const t3Projects = useT3Projects()
   const [promptReady] = useState(canSendPrompts)
   const promptModels = useMemo(() => modelChoices(Object.values(bridge.teamSnapshots)), [bridge.teamSnapshots])
@@ -85,8 +91,7 @@ export function AgentVisualizer({ desktopWidget = false }: { desktopWidget?: boo
     updateAgentPosition,
   } = useAgentSimulation({
     restoring: bridge.restoring,
-    // The board does not need the canvas animation; the graph pane does.
-    visible: bridge.viewVisible && (!teamMode || teamPane === 'graph'),
+    visible: bridge.viewVisible && (!teamMode || teamNeedsSimulation),
     animationMode: bridge.animationMode,
     animationSpeed: bridge.animationSpeed,
     useMockData: bridge.useMockData,
@@ -261,7 +266,7 @@ export function AgentVisualizer({ desktopWidget = false }: { desktopWidget?: boo
       <div className="agent-flow-ui h-screen w-screen relative overflow-hidden" style={{ background: '#030a13' }}>
         <TeamWorkspace
           widget={desktopWidget}
-          sessions={bridge.sessions.filter(session => session.id.startsWith('t3:'))}
+          sessions={t3Sessions}
           selectedSessionId={bridge.selectedSessionId}
           onSelectSession={bridge.selectSession}
           teamSnapshots={bridge.teamSnapshots}
@@ -275,17 +280,30 @@ export function AgentVisualizer({ desktopWidget = false }: { desktopWidget?: boo
           onPane={pane => { setTeamPane(pane); setZoomToFitTrigger(value => value + 1) }}
           viewerControls={<FlowControls bridge={bridge} />}
           promptBar={promptReady && !desktopWidget ? (
-            <PromptBar projects={t3Projects} threads={bridge.sessions.filter(session => session.id.startsWith('t3:'))} models={promptModels}
+            <PromptBar projects={t3Projects} threads={t3Sessions} models={promptModels}
               selectedThreadId={bridge.selectedSessionId} onSent={setPendingSession} />
           ) : null}
-          renderGraph={(selectedId, onSelect, hiddenIds, mission) => (
+          renderGraph={(selectedId, onSelect, hiddenIds, _mission, live) => (teamSnapshot !== undefined || t3Sessions.length > 0) ? (
+            <NeuralShellGraph
+              sessions={t3Sessions}
+              selectedSessionId={bridge.selectedSessionId}
+              onSelectSession={bridge.selectSession}
+              teamSnapshots={bridge.teamSnapshots}
+              live={live}
+              visible={bridge.viewVisible}
+              animationMode={bridge.animationMode}
+              animationSpeed={bridge.animationSpeed}
+              selectedAgentId={selectedId}
+              onSelect={onSelect}
+              fitTrigger={zoomToFitTrigger}
+            />
+          ) : (
             <AgentCanvas
               topInset={12}
               visible={bridge.viewVisible && !bridge.restoring}
               restoring={bridge.restoring}
               showAllAgents={showAllAgents}
               hiddenAgentIds={hiddenIds}
-              mission={mission}
               currentRoundOnly={false}
               animationMode={bridge.animationMode}
               animationSpeed={bridge.animationSpeed}

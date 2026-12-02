@@ -6,7 +6,7 @@
  * The canvas draws this view; it does not decide semantics itself.
  */
 import type { TeamActivity, TeamAgentRow, TeamSnapshot, TeamTaskRow } from './team-types'
-import {compareTeamTaskRecency} from './team-model'
+import {compareTeamTaskRecency, teamTitle} from './team-model'
 
 /** Delivery stage of the link from a parent (delegator) to a child. */
 export type MissionStage =
@@ -56,6 +56,10 @@ export interface MissionNode {
   collapsed: boolean
   hiddenChildren: number
   summary: { children: number; working: number; waiting: number; failed: number }
+  /** Tool calls T3 counted for this agent. */
+  tools: number
+  /** Kind of the open runtime request while the agent waits for the user. */
+  requestKind: string | null
   /** e.g. "codex::gpt-6.1-sol"; null when T3 reports neither. */
   modelLine: string | null
   /** Code-style status, e.g. "$ running a command" or "sent // await ack". */
@@ -67,17 +71,35 @@ export interface MissionView {
   links: MissionLink[]
   /** Non-sensitive team counters for the decorative data ring around the lead. */
   dataRing: string
+  title: string
+  /** Delegated agents per delivery stage, including those folded into a settled sub-team. */
+  counts: Partial<Record<MissionStage, number>>
+  /** Finished agents the Graph's Active team scope left out of the map proper. */
+  finishedHidden?: number
+  /** Agents shown only as small satellites of an agent on the map: no plate and no link of their own. */
+  moons?: MissionMoon[]
+}
+
+export interface MissionMoon {
+  id: string
+  /** Nearest ancestor that has its own core on the map. */
+  parentId: string
+  name: string
+  runtime: TeamAgentRow['runtime']
+  stage: MissionStage
+  /** 'quiet' still has a result the lead has not read; 'settled' is finished business. */
+  kind: 'quiet' | 'settled'
 }
 
 /** Code-style tag drawn on each link. */
 export const STAGE_TAG: Record<MissionStage, { word: string; rest: string }> = {
-  working: { word: 'dispatch', rest: '(task)' },
+  working: { word: 'dispatch', rest: '()' },
   waiting: { word: 'await', rest: ' you()' },
-  queued: { word: 'return', rest: ' // waiting' },
-  sent: { word: 'send', rest: '(result)' },
+  queued: { word: 'return', rest: ' …' },
+  sent: { word: 'send', rest: '() ↗' },
   received: { word: 'ack', rest: ' ✓' },
   failed: { word: 'throw', rest: ' Err' },
-  discarded: { word: 'drop', rest: ' // discarded' },
+  discarded: { word: 'drop', rest: '()' },
   cancelled: { word: 'cancel', rest: '()' },
   unknown: { word: '//', rest: ' no record' },
 }
@@ -167,19 +189,92 @@ function modelLine(agent: TeamAgentRow): string | null {
   return `${agent.runtime ?? 'agent'}::${model || 'unknown'}`
 }
 
+/** Finished business: the lead has read the result, or never will. */
+const SETTLED_STAGES: ReadonlySet<MissionStage> = new Set<MissionStage>(['received', 'discarded', 'cancelled'])
+export const isSettledStage = (stage: string) => SETTLED_STAGES.has(stage as MissionStage)
+
+function latestTasks(tasks: readonly TeamTaskRow[]): Map<string, TeamTaskRow> {
+  const latest = new Map<string, TeamTaskRow>()
+  for (const task of tasks) {
+    const known = latest.get(task.childId)
+    if (!known || compareTeamTaskRecency(task, known) <= 0) latest.set(task.childId, task)
+  }
+  return latest
+}
+
+/** With more delegated agents than this on the map, the quiet ones move into orbit as satellites. */
+export const CROWDED_ABOVE = 8
+/** Nothing is happening and nobody is needed: these may give up their plate on a crowded map. */
+const QUIET_STAGES: ReadonlySet<MissionStage> = new Set<MissionStage>(['queued', 'sent', 'received', 'discarded', 'cancelled', 'unknown'])
+
+const moonKind = (stage: MissionStage): MissionMoon['kind'] => SETTLED_STAGES.has(stage) ? 'settled' : 'quiet'
+
 /**
+ * Move the quiet leaves of a crowded map into orbit, deepest first, so a branch with nothing but quiet
+ * work gives up all its plates. Working, waiting and failed agents always keep theirs.
+ */
+function thinCrowd(view: MissionView): MissionView {
+  if (view.nodes.size - 1 <= CROWDED_ABOVE) return view
+  const inbound = new Map(view.links.map(link => [link.to, link]))
+  const children = new Map<string, number>()
+  for (const link of view.links) children.set(link.from, (children.get(link.from) ?? 0) + 1)
+  const gone = new Set<string>()
+  const moons: MissionMoon[] = []
+  for (const node of [...view.nodes.values()].sort((a, b) => b.depth - a.depth)) {
+    const link = inbound.get(node.id)
+    if (!link || children.get(node.id) || node.attention || link.alert || !QUIET_STAGES.has(link.stage)) continue
+    if (node.status === 'running' || node.status === 'thinking' || node.status === 'background') continue
+    gone.add(node.id)
+    children.set(link.from, children.get(link.from)! - 1)
+    moons.push({ id: node.id, parentId: link.from, name: node.name, runtime: node.runtime, stage: link.stage, kind: moonKind(link.stage) })
+  }
+  if (!gone.size) return view
+  // A satellite whose parent also went into orbit moves up to the nearest agent that stayed.
+  for (const moon of moons) while (gone.has(moon.parentId)) moon.parentId = inbound.get(moon.parentId)!.from
+  return { ...view, nodes: new Map([...view.nodes].filter(([id]) => !gone.has(id))), links: view.links.filter(link => !gone.has(link.to)), moons }
+}
+
+/**
+ * The Graph tab's view of a team.
+ * - active: finished work leaves the map and lingers as faint satellites of its parent. A result that is
+ *   queued or sent (not yet read) and a failure stay, as does an agent that other shown work hangs from.
+ *   Nothing is folded.
+ * - session: everyone, with settled sub-teams folded until expanded.
+ * Either way a crowded map keeps plates for what needs attention and puts the quiet rest in orbit.
+ */
+export function buildGraphView(snapshot: TeamSnapshot, scope: 'active' | 'session', expanded: ReadonlySet<string> = new Set()): MissionView | null {
+  if (scope === 'session') {
+    const view = buildMissionView(snapshot, undefined, expanded)
+    return view && thinCrowd(view)
+  }
+  const latest = latestTasks(snapshot.tasks)
+  const stageOf = (agent: TeamAgentRow) => missionStage(agent, latest.get(agent.id))
+  const open = new Set(snapshot.agents.filter(agent => !SETTLED_STAGES.has(stageOf(agent))).map(agent => agent.id))
+  const full = buildMissionView(snapshot, open, expanded, false)
+  if (!full) return null
+  const view = thinCrowd(full)
+  const byId = new Map(snapshot.agents.map(agent => [agent.id, agent]))
+  const lead = full.nodes.keys().next().value!
+  const ghosts: MissionMoon[] = []
+  for (const agent of snapshot.agents) {
+    if (full.nodes.has(agent.id)) continue
+    let parentId = agent.parentId ?? lead
+    for (let guard = 0; !view.nodes.has(parentId) && guard <= snapshot.agents.length; guard++) parentId = byId.get(parentId)?.parentId ?? lead
+    ghosts.push({ id: agent.id, parentId: view.nodes.has(parentId) ? parentId : lead, name: agent.name, runtime: agent.runtime, stage: stageOf(agent), kind: 'settled' })
+  }
+  return { ...view, finishedHidden: ghosts.length, moons: [...view.moons ?? [], ...ghosts] }
+}
+
+/**
+ * @param fold Whether settled sub-teams fold into their sub-lead.
  * @param visible IDs the current scope shows (Active team or Whole session). The lead is always kept.
  * @param expanded Sub-leads the user unfolded; settled sub-teams fold by default.
  */
-export function buildMissionView(snapshot: TeamSnapshot, visible?: ReadonlySet<string>, expanded: ReadonlySet<string> = new Set()): MissionView | null {
+export function buildMissionView(snapshot: TeamSnapshot, visible?: ReadonlySet<string>, expanded: ReadonlySet<string> = new Set(), fold = true): MissionView | null {
   const lead = snapshot.agents.find(agent => agent.role === 'lead') ?? snapshot.agents.find(agent => !agent.parentId)
   if (!lead) return null
   const byId = new Map(snapshot.agents.map(agent => [agent.id, agent]))
-  const latestTask = new Map<string, TeamTaskRow>()
-  for (const task of snapshot.tasks) {
-    const known = latestTask.get(task.childId)
-    if (!known || compareTeamTaskRecency(task,known)<=0) latestTask.set(task.childId, task)
-  }
+  const latestTask = latestTasks(snapshot.tasks)
   // A shown agent keeps its delegation chain, so the path from the lead stays drawable.
   let shown: ReadonlySet<string> | undefined = visible
   if (visible) {
@@ -240,7 +335,7 @@ export function buildMissionView(snapshot: TeamSnapshot, visible?: ReadonlySet<s
     maxDepth = Math.max(maxDepth, depth)
     const kids = children.get(agent.id) ?? []
     const role: MissionNode['role'] = agent === lead ? 'lead' : kids.length ? 'sublead' : 'worker'
-    const collapsed = role === 'sublead' && settled.get(agent.id)! && !expanded.has(agent.id)
+    const collapsed = fold && role === 'sublead' && settled.get(agent.id)! && !expanded.has(agent.id)
     const own = needs(agent)
     const nodeStage = stage.get(agent.id) ?? 'working'
     nodes.set(agent.id, {
@@ -253,6 +348,7 @@ export function buildMissionView(snapshot: TeamSnapshot, visible?: ReadonlySet<s
             : nodeStage === 'cancelled' || nodeStage === 'discarded' ? '⊘' : nodeStage === 'failed' ? '!' : '·',
       attention: own, collapsed, hiddenChildren: collapsed ? summary.get(agent.id)!.children : 0,
       summary: summary.get(agent.id)!, modelLine: modelLine(agent), statusLine: statusLine(agent, nodeStage, role),
+      tools: agent.toolCallCount, requestKind: agent.requestKind,
     })
     if (collapsed || !kids.length) return
     // Weight sectors by visible subtree size so busy branches get room.
@@ -277,5 +373,11 @@ export function buildMissionView(snapshot: TeamSnapshot, visible?: ReadonlySet<s
   place(lead, 0, 0, 0, 0, Math.PI * 2)
 
   const tools = snapshot.agents.reduce((sum, agent) => sum + agent.toolCallCount, 0)
-  return { nodes, links, dataRing: `agents:${nodes.size} · tools:${tools} · depth:${maxDepth} · ` }
+  const counts: MissionView['counts'] = {}
+  for (const agent of snapshot.agents) {
+    if (agent === lead || (shown && !shown.has(agent.id))) continue
+    const own = stage.get(agent.id)!
+    counts[own] = (counts[own] ?? 0) + 1
+  }
+  return { nodes, links, dataRing: `agents:${nodes.size} · tools:${tools} · depth:${maxDepth} · `, title: teamTitle(snapshot.title), counts }
 }
