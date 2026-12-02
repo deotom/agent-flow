@@ -598,3 +598,10 @@
 .jv-lamp[data-status="background"] .jv-lamp-arc { stroke-dasharray: 4 6; }
 .jv-lamp[data-status="background"] .jv-lamp-rotor { animation: jv-spin calc(6s * var(--jv-speed)) linear infinite; }
 .jv-row[data-live="true"][data-status="background"]::after { opacity: 1; animation: jv-row-sweep calc(6s * var(--jv-speed)) ease-in-out infinite; }
+
+.jv-board-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
+.jv-board-shell > .jv-board { flex: 1 1 0; min-height: 0; }
+.jv-live-team + .jv-live-team { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--jv-line); }
+.jv-live-team-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; min-width: 0; }
+.jv-live-team-head strong { font-size: 13px; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-live-team-head .af-board-team-focus { margin-left: auto; }

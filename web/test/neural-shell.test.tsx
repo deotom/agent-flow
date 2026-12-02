@@ -247,6 +247,44 @@ describe('neural-shell-engine', () => {
     assert.equal(emptyModel.lead.name, 'Empty Thread')
   })
 
+  it('folds idle leaf workers onto the 3D shell without ghost outer orbits while keeping idle sub-leads with active children', () => {
+    const idleLeafSnap = makeTeam(
+      [
+        makeLead({ status: 'running', runtime: 'gemini', model: 'gemini-3.1-pro' }),
+        makeAgent('w-idle', { name: 'Graph Perf & Data Auditor', runtime: 'gemini', model: 'gemini-3.1-pro', status: 'idle' }),
+        makeAgent('sub-idle', { status: 'idle', runtime: 'claude' }),
+        makeAgent('w-child-run', { parentId: 'sub-idle', status: 'running', runtime: 'codex' }),
+      ],
+      [
+        makeTask('w-idle', { status: 'working', delivery: 'none' }),
+        makeTask('sub-idle', { status: 'done', delivery: 'received' }),
+        makeTask('w-child-run', { parentId: 'sub-idle', status: 'working', delivery: 'none' }),
+      ],
+    )
+    const model = buildNeuralModel(idleLeafSnap)
+    const idleLeaf = model.byId.get('w-idle')
+    assert.ok(idleLeaf)
+    assert.equal(idleLeaf.status, 'idle')
+    assert.equal(idleLeaf.kind, 'dust', 'idle leaf worker folds onto the 3D shell')
+    assert.equal(model.live.some(n => n.id === 'w-idle'), false)
+    assert.equal(model.links.some(l => l.id === 'w-idle'), false)
+    assert.ok(model.counts.settled >= 1)
+    assert.equal(model.byId.get('sub-idle')?.kind, 'sub', 'idle sub-lead holding an active child stays outer')
+    assert.equal(model.byId.get('w-child-run')?.kind, 'worker')
+
+    // Re-activating an idle leaf brings it smoothly back out to orbit.
+    const resumedSnap = makeTeam(
+      [
+        makeLead({ status: 'running', runtime: 'gemini' }),
+        makeAgent('w-idle', { name: 'Graph Perf & Data Auditor', runtime: 'gemini', status: 'running' }),
+      ],
+      [makeTask('w-idle', { status: 'working', delivery: 'none' })],
+    )
+    const resumed = buildNeuralModel(resumedSnap)
+    assert.equal(resumed.byId.get('w-idle')?.kind, 'worker')
+    assert.equal(resumed.live.some(n => n.id === 'w-idle'), true)
+  })
+
   it('enforces 0 FPS idle gate in neuralMotionInterval', () => {
     assert.equal(neuralMotionInterval(false, { visible: true, live: true, mode: 'full' }), null)
     assert.equal(neuralMotionInterval(true, { visible: false, live: true, mode: 'full' }), null)

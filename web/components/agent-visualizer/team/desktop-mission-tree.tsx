@@ -17,6 +17,8 @@ export interface DesktopMissionGraphProps{
   atlas:CanvasImageSource|null
   appearanceFor:(id:string)=>OfficeAppearance|undefined
   onSelect:(id:string|null)=>void
+  embedded?:boolean
+  hideAlert?:boolean
 }
 
 const RUNTIME_LABEL:Record<string,string>={claude:'Claude',codex:'Codex',gemini:'Gemini',copilot:'Copilot',cursor:'Cursor'}
@@ -133,6 +135,15 @@ function measure(canvas:HTMLElement,mission:MissionView):Layout|null{
   return {w:box.width,h:box.height,trunks,edges}
 }
 
+export function findAttention(mission:MissionView):MissionNode|undefined{
+  let found:MissionNode|undefined
+  for(const node of mission.nodes.values()){
+    if(node.attention==='waiting')return node
+    if(node.attention==='failed')found??=node
+  }
+  return found
+}
+
 /** Delegation tree, selection spotlight and the most urgent agent. */
 export function useMissionGraph(mission:MissionView,selected:string|null){
   const linkTo=useMemo(()=>new Map(mission.links.map(link=>[link.to,link])),[mission])
@@ -158,14 +169,7 @@ export function useMissionGraph(mission:MissionView,selected:string|null){
     return set
   },[selected,mission,linkTo,children])
 
-  const attention=useMemo(()=>{
-    let found:MissionNode|undefined
-    for(const node of mission.nodes.values()){
-      if(node.attention==='waiting')return node
-      if(node.attention==='failed')found??=node
-    }
-    return found
-  },[mission])
+  const attention=useMemo(()=>findAttention(mission),[mission])
 
   return {linkTo,roots,children,chain,attention}
 }
@@ -221,7 +225,7 @@ export function cardState(node:MissionNode,link:MissionLink|undefined,parent:Mis
   return {label,tone,description,busy,fx}
 }
 
-export const DesktopMissionTree=memo(function DesktopMissionTree({mission,selected,live,motion='full',visible=true,atlas,appearanceFor,onSelect}:DesktopMissionGraphProps) {
+export const DesktopMissionTree=memo(function DesktopMissionTree({mission,selected,live,motion='full',visible=true,atlas,appearanceFor,onSelect,embedded=false,hideAlert=false}:DesktopMissionGraphProps) {
   const uid=useId().replace(/[^a-zA-Z0-9]/g,'')
   const {linkTo,roots,children,chain,attention}=useMissionGraph(mission,selected)
   const {canvas,layout}=useFlowLayout<Layout>(mission,measure)
@@ -290,8 +294,8 @@ export const DesktopMissionTree=memo(function DesktopMissionTree({mission,select
     </div>)}
   </div>
 
-  return <section className="af-flow-scroll" aria-label="Team relationships" tabIndex={0} data-animate={animate} data-paused={!visible||undefined}>
-    {attention&&<div className="af-flow-alert" data-tone={attention.attention} role="status">
+  const inner=<>
+    {!hideAlert&&attention&&<div className="af-flow-alert" data-tone={attention.attention} role="status">
       <span className="af-flow-alert-msg"><span className="af-flow-alert-badge" aria-hidden="true">!</span>
         <span className="af-flow-alert-text"><strong>{attention.name}</strong> · {attention.attention==='waiting'?humanStatus(attention.statusLine):'Failed'}</span></span>
       <button type="button" className="af-flow-jump" onClick={()=>jump(attention.id)}>Jump</button>
@@ -326,5 +330,9 @@ export const DesktopMissionTree=memo(function DesktopMissionTree({mission,select
         </div>)}
       </div>
     </div>
-  </section>
+  </>
+
+  return embedded
+    ? <div className="af-flow-embed" data-animate={animate} data-paused={!visible||undefined}>{inner}</div>
+    : <section className="af-flow-scroll" aria-label="Team relationships" tabIndex={0} data-animate={animate} data-paused={!visible||undefined}>{inner}</section>
 })

@@ -42,3 +42,8 @@
 .af-dag-chip .af-flow-chip-left { flex: 1 1 auto; max-width: 100%; }
 .af-dag-chip .af-flow-role { padding: 0 4px; font-size: 8.5px; line-height: 13px; }
 .af-dag-chip .af-flow-chip-badge { margin-left: auto; }
+
+/* Embedded DAG inside Board Live multi-active-session stack */
+.af-dag-embed { width: 100%; overflow-x: auto; }
+.af-dag-embed .af-dag-canvas { flex: none; justify-content: flex-start; padding: 10px 18px 18px; }
+.af-dag .af-board-team-head { max-width: none; padding: 10px 18px 0; }

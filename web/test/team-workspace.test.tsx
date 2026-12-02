@@ -9,7 +9,7 @@ const require=createRequire(import.meta.url)
 // Styles belong to browser rendering; test the actual workspace markup.
 const previousCss=require.extensions['.css']
 require.extensions['.css']=()=>{}
-const {TeamWorkspace}=require('../components/agent-visualizer/team/team-workspace') as typeof import('../components/agent-visualizer/team/team-workspace')
+const { TeamWorkspace, isSnapshotLiveActive, resolveBoardLiveSessions } = require('../components/agent-visualizer/team/team-workspace') as typeof import('../components/agent-visualizer/team/team-workspace')
 if(previousCss)require.extensions['.css']=previousCss;else delete require.extensions['.css']
 const snapshot:TeamSnapshot={sessionId:'s',title:'Example team',active:true,updatedAt:1,tasks:[],agents:[{id:'lead',parentId:null,role:'lead',name:'Lead',runtime:'codex',model:null,status:'thinking',task:null,activities:[],requestKind:null,context:null,toolCallCount:0,hasThread:true,startedAt:1,updatedAt:1,completedAt:null}]}
 const props={sessions:[{id:'s',label:'Example team',status:'active' as const,startTime:1,lastActivityTime:1}],selectedSessionId:'s',onSelectSession:()=>{},teamSnapshots:{s:snapshot},health:null,transport:'open' as const,animationMode:'off' as const,scope:'active' as const,onScope:()=>{},onPane:()=>{},renderGraph:()=> <div data-testid="team-graph">Actual graph slot</div>}
@@ -69,6 +69,109 @@ it('renders a single Desktop navigation row and an actionable Board card', () =>
   assert.match(html, /class="af-flow-card" data-flow-node="lead"[^>]*data-tone="waiting"/)
   assert.match(html, /class="af-flow-status" data-tone="waiting">Needs you<\/span>/)
   assert.match(html, /class="af-flow-alert"[\s\S]*>Jump</)
+ } finally {
+  if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument)
+  else Reflect.deleteProperty(globalThis, 'document')
+ }
+})
+
+it('resolves Board Live sessions strictly to active work, preserves stable slot order across updates, and falls back to latest when idle', () => {
+ const mkAgent = (id: string, status: TeamSnapshot['agents'][number]['status'], role: 'lead' | 'worker' = 'worker', parentId: string | null = 'lead') => ({
+  id, parentId, role, name: id, runtime: 'claude' as const, model: null, status, task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 1, updatedAt: 1, completedAt: null,
+ })
+ const snapRunA: TeamSnapshot = { sessionId: 'sA', title: 'Alpha Lead', project: 'AgentFlow', active: true, updatedAt: 100, tasks: [], agents: [mkAgent('lead', 'running', 'lead', null)] }
+ const snapSentB: TeamSnapshot = {
+  sessionId: 'sB', title: 'Beta Returning', project: 'VendorSmart', active: false, updatedAt: 200,
+  tasks: [{ id: 'tb', childId: 'w1', parentId: 'lead', name: 'w1', model: null, task: null, result: 'ok', status: 'done', delivery: 'delivered', startedAt: 1, completedAt: 2, updatedAt: 200 }],
+  agents: [mkAgent('lead', 'idle', 'lead', null), mkAgent('w1', 'done')],
+ }
+ const snapIdleC: TeamSnapshot = { sessionId: 'sC', title: 'Gamma Idle', project: 'AgentFlow', active: false, updatedAt: 999, tasks: [], agents: [mkAgent('lead', 'idle', 'lead', null)] }
+ const snapNewD: TeamSnapshot = { sessionId: 'sD', title: 'Delta Same Project', project: 'AgentFlow', active: true, updatedAt: 50, tasks: [], agents: [mkAgent('lead', 'thinking', 'lead', null)] }
+
+ assert.equal(isSnapshotLiveActive(snapRunA), true)
+ assert.equal(isSnapshotLiveActive(snapSentB), true)
+ assert.equal(isSnapshotLiveActive(snapIdleC), false)
+
+ const sessions = [
+  { id: 'sB', label: 'Beta Returning', status: 'completed' as const, startTime: 20, lastActivityTime: 200 },
+  { id: 'sA', label: 'Alpha Lead', status: 'active' as const, startTime: 10, lastActivityTime: 100 },
+  { id: 'sC', label: 'Gamma Idle', status: 'completed' as const, startTime: 30, lastActivityTime: 999 },
+ ]
+ const first = resolveBoardLiveSessions(sessions, { sA: snapRunA, sB: snapSentB, sC: snapIdleC })
+ assert.deepEqual(first.entries.map(e => e.session.id), ['sA', 'sB'])
+ assert.equal(first.isFallbackIdle, false)
+ assert.equal(first.liveCount, 2)
+
+ // Volatile updatedAt bump on sB must not reorder existing slots, and new AgentFlow session sD clusters next to sA.
+ const next = resolveBoardLiveSessions(
+  [...sessions, { id: 'sD', label: 'Delta Same Project', status: 'active' as const, startTime: 40, lastActivityTime: 50 }],
+  { sA: { ...snapRunA, updatedAt: 101 }, sB: { ...snapSentB, updatedAt: 9999 }, sC: snapIdleC, sD: snapNewD },
+  first.slotOrder,
+ )
+ assert.deepEqual(next.entries.map(e => e.session.id), ['sA', 'sD', 'sB'])
+
+ // All-idle fallback selects the latest session cleanly.
+ const allIdle = resolveBoardLiveSessions(
+  [{ id: 'sA', label: 'Alpha', status: 'completed' as const, startTime: 1, lastActivityTime: 10 }, { id: 'sC', label: 'Gamma Idle', status: 'completed' as const, startTime: 2, lastActivityTime: 999 }],
+  { sA: { ...snapIdleC, sessionId: 'sA', title: 'Alpha', updatedAt: 10 }, sC: snapIdleC },
+ )
+ assert.equal(allIdle.isFallbackIdle, true)
+ assert.equal(allIdle.liveCount, 0)
+ assert.deepEqual(allIdle.entries.map(e => e.session.id), ['sC'])
+})
+
+it('renders Board Live multi-active-session view by default when multiple sessions exist and unifies cross-team attention', () => {
+ const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+ Object.defineProperty(globalThis, 'document', { configurable: true, value: { documentElement: { dataset: { agentFlowHost: 'desktop' } } } })
+ try {
+  const teamFail: TeamSnapshot = {
+   sessionId: 's1', title: 'Team Alpha Fail', project: 'AgentFlow', active: true, updatedAt: 10, tasks: [],
+   agents: [
+    { id: 'lead', parentId: null, role: 'lead', name: 'Lead A', runtime: 'claude', model: null, status: 'running', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 1, updatedAt: 10, completedAt: null },
+    { id: 'w-fail', parentId: 'lead', role: 'worker', name: 'Worker Fail', runtime: 'codex', model: null, status: 'failed', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 2, updatedAt: 10, completedAt: 10 },
+   ],
+  }
+  const teamWait: TeamSnapshot = {
+   sessionId: 's2', title: 'Team Beta Wait', project: 'VendorSmart', active: true, updatedAt: 20, tasks: [],
+   agents: [
+    { id: 'lead', parentId: null, role: 'lead', name: 'Lead B', runtime: 'codex', model: null, status: 'thinking', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 1, updatedAt: 20, completedAt: null },
+    { id: 'w-wait', parentId: 'lead', role: 'worker', name: 'Worker Wait', runtime: 'codex', model: null, status: 'waiting_approval', task: 'Deploy', activities: [], requestKind: 'exec', context: null, toolCallCount: 0, hasThread: true, startedAt: 2, updatedAt: 20, completedAt: null },
+   ],
+  }
+  const teamIdle: TeamSnapshot = {
+   sessionId: 's3', title: 'Team Gamma Idle', project: 'AgentFlow', active: false, updatedAt: 50, tasks: [],
+   agents: [{ id: 'lead', parentId: null, role: 'lead', name: 'Lead C', runtime: 'gemini', model: null, status: 'idle', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 1, updatedAt: 50, completedAt: null }],
+  }
+  const multiHtml = renderToStaticMarkup(
+   <TeamWorkspace
+    {...props}
+    sessions={[
+     { id: 's1', label: 'Team Alpha Fail', status: 'active', startTime: 1, lastActivityTime: 10 },
+     { id: 's2', label: 'Team Beta Wait', status: 'active', startTime: 2, lastActivityTime: 20 },
+     { id: 's3', label: 'Team Gamma Idle', status: 'completed', startTime: 3, lastActivityTime: 50 },
+    ]}
+    selectedSessionId="s1"
+    teamSnapshots={{ s1: teamFail, s2: teamWait, s3: teamIdle }}
+    widget
+    pane="board"
+   />,
+  )
+  assert.match(multiHtml, /class="af-board-hud"/)
+  assert.match(multiHtml, /Live · 2 Working/)
+  assert.match(multiHtml, /aria-pressed="true"[^>]*>Live<\/button>/)
+  assert.match(multiHtml, /aria-pressed="false"[^>]*>Focus<\/button>/)
+  assert.match(multiHtml, /data-flow-session="s1"/)
+  assert.match(multiHtml, /data-flow-session="s2"/)
+  assert.doesNotMatch(multiHtml, /data-flow-session="s3"/)
+  // One unified alert prioritizing waiting in s2 over failed in s1.
+  assert.equal((multiHtml.match(/class="af-flow-alert"/g) ?? []).length, 1)
+  assert.match(multiHtml, /af-flow-alert[\s\S]*<strong>Worker Wait<\/strong>[\s\S]*\(Team Beta Wait\)/)
+  assert.match(multiHtml, /class="af-board-team-project">AgentFlow<\/span>/)
+  assert.match(multiHtml, /class="af-board-team-focus"[^>]*>Focus<\/button>/)
+
+  // Single-session renders cleanly without multi-session Board HUD chrome.
+  const singleHtml = renderToStaticMarkup(<TeamWorkspace {...props} widget pane="board" />)
+  assert.doesNotMatch(singleHtml, /class="af-board-hud"/)
  } finally {
   if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument)
   else Reflect.deleteProperty(globalThis, 'document')

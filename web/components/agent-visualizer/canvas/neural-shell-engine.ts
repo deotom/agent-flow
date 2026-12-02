@@ -732,8 +732,8 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
     byId.get(n.parentId)!.kids.push(n)
   }
 
-  // Workers that are settled, cancelled, or failed fold onto the 3D shell unless holding active descendants
-  const isShellLeaf = (st: NeuralStatus) => st === 'received' || st === 'cancelled' || st === 'failed'
+  // Workers that are settled, idle, cancelled, or failed fold onto the 3D shell unless holding active descendants
+  const isShellLeaf = (st: NeuralStatus) => st === 'received' || st === 'cancelled' || st === 'failed' || st === 'idle'
   const staysOuter = new Set<string>([lead.id])
   const markAncestors = (n: NeuralNode) => {
     let cur: NeuralNode | undefined = n

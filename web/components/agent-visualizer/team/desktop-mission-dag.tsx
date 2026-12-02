@@ -80,7 +80,7 @@ function measureDag(canvas:HTMLElement,mission:MissionView):Layout|null{
 }
 
 /** Wide layout of the desktop Graph tab: one column per delegation depth, lead on the left. */
-export const DesktopMissionDag=memo(function DesktopMissionDag({mission,selected,live,motion='full',visible=true,atlas,appearanceFor,onSelect}:DesktopMissionGraphProps){
+export const DesktopMissionDag=memo(function DesktopMissionDag({mission,selected,live,motion='full',visible=true,atlas,appearanceFor,onSelect,embedded=false,hideAlert=false}:DesktopMissionGraphProps){
   const uid=useId().replace(/[^a-zA-Z0-9]/g,'')
   const {linkTo,roots,children,chain,attention}=useMissionGraph(mission,selected)
   const {canvas,layout}=useFlowLayout<Layout>(mission,measureDag)
@@ -146,8 +146,8 @@ export const DesktopMissionDag=memo(function DesktopMissionDag({mission,selected
     </button>
   }
 
-  return <section className="af-flow-scroll af-dag" aria-label="Team relationships" tabIndex={0} data-animate={animate} data-paused={!visible||undefined}>
-    {attention&&<div className="af-flow-alert" data-tone={attention.attention} role="status">
+  const content=<>
+    {!hideAlert&&attention&&<div className="af-flow-alert" data-tone={attention.attention} role="status">
       <span className="af-flow-alert-msg"><span className="af-flow-alert-badge" aria-hidden="true">!</span>
         <span className="af-flow-alert-text"><strong>{attention.name}</strong> · {attention.attention==='waiting'?humanStatus(attention.statusLine):'Failed'}</span></span>
       <button type="button" className="af-flow-jump" onClick={()=>jump(attention.id)}>Jump</button>
@@ -183,5 +183,9 @@ export const DesktopMissionDag=memo(function DesktopMissionDag({mission,selected
       {keyframes&&<style>{keyframes}</style>}
       {columns.map((nodes,depth)=><div key={depth} className="af-dag-col" data-depth={depth}>{nodes.map(card)}</div>)}
     </div>
-  </section>
+  </>
+
+  return embedded
+    ? <div className="af-flow-embed af-dag-embed" data-animate={animate} data-paused={!visible||undefined}>{content}</div>
+    : <section className="af-flow-scroll af-dag" aria-label="Team relationships" tabIndex={0} data-animate={animate} data-paused={!visible||undefined}>{content}</section>
 })

@@ -1,10 +1,10 @@
 'use client'
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { SessionInfo } from '@/lib/bridge-types'
 import type { SourceHealth, TeamAgentRow, TeamSnapshot, TeamTaskRow, TransportState } from '@/lib/team-types'
 import { LEGEND, STATUS_LABEL, ageLabel, buildTeamView, compareTeamTaskRecency, connectionView, deliverySteps, describeActivity, teamTitle, treeGuides, type AttentionItem, type TreeGuide, type ConnectionView, type TeamRow, type TeamScope, type TeamView } from '@/lib/team-model'
-import { buildGraphView, buildMissionView, type MissionView } from '@/lib/mission-model'
+import { buildGraphView, buildMissionView, type MissionNode, type MissionView } from '@/lib/mission-model'
 import { formatModelName } from '@/lib/utils'
 import type { AnimationMode } from '@/lib/viewer-preferences'
 import { FlowIcon } from '../flow-icon'
@@ -14,8 +14,9 @@ import { officeAppearance, officeKey } from '@/lib/office-model'
 import { OfficeAvatarPortrait } from '../office/office-avatar-portrait'
 import { isDesktopAvatarHost, useOfficeAvatarArt } from '../office/use-office-avatar-art'
 import { useOfficeIdentities } from '../office/use-office-identities'
-import { DesktopMissionTree } from './desktop-mission-tree'
+import { DesktopMissionTree, findAttention, humanStatus, prefersSmoothScroll } from './desktop-mission-tree'
 import { DesktopMissionDag, useWideGraph } from './desktop-mission-dag'
+import { sameRealProject } from '../canvas/neural-shell-engine'
 import { ATTENTION_NOTIFY_STORAGE_KEY, collectAttentionAlerts, createAttentionTracker, formatAttentionNotification, readAttentionNotifyEnabled, writeAttentionNotifyEnabled } from '@/lib/attention-notify'
 import { canNotifyDesktop, notifyDesktop } from '@/lib/desktop-actions'
 import '../office/office.css'
@@ -360,6 +361,241 @@ function DetailPanel({ snapshot, agentId, live, now, portrait, onSelect, onClose
   )
 }
 
+const LIVE_AGENT_STATUSES = new Set<TeamAgentRow['status']>(['running', 'thinking', 'background', 'waiting_approval', 'waiting_input'])
+
+function latestTaskMap(tasks: readonly TeamTaskRow[]): Map<string, TeamTaskRow> {
+  const latest = new Map<string, TeamTaskRow>()
+  for (const task of tasks) {
+    const known = latest.get(task.childId)
+    if (!known || compareTeamTaskRecency(task, known) <= 0) latest.set(task.childId, task)
+  }
+  return latest
+}
+
+/** True when a team snapshot has live running/thinking/waiting work or an unacknowledged delivered result. */
+export function isSnapshotLiveActive(snapshot: TeamSnapshot): boolean {
+  const latest = latestTaskMap(snapshot.tasks)
+  return snapshot.agents.some(agent =>
+    LIVE_AGENT_STATUSES.has(agent.status) ||
+    (agent.role !== 'lead' && agent.status === 'done' && latest.get(agent.id)?.delivery === 'delivered'),
+  )
+}
+
+export interface BoardLiveEntry {
+  session: SessionInfo
+  snapshot: TeamSnapshot
+  title: string
+  project: string | null
+  isLive: boolean
+  needsYou: number
+  working: number
+  leadActive: boolean
+  totalWorkers: number
+  updatedAt: number
+}
+
+export interface BoardLiveResult {
+  entries: BoardLiveEntry[]
+  allSessions: BoardLiveEntry[]
+  slotOrder: string[]
+  isFallbackIdle: boolean
+  liveCount: number
+  totalWorkingAgents: number
+  totalNeedsYou: number
+}
+
+/** Selects active sessions for Board Live mode, preserving spatial slot order and grouping same-project sessions. */
+export function resolveBoardLiveSessions(
+  sessions: readonly SessionInfo[],
+  teamSnapshots: Record<string, TeamSnapshot>,
+  prevSlotOrder: readonly string[] = [],
+): BoardLiveResult {
+  const mapped: BoardLiveEntry[] = []
+  for (const session of sessions) {
+    const snapshot = teamSnapshots[session.id]
+    if (!snapshot) continue
+    const latest = latestTaskMap(snapshot.tasks)
+    const lead = snapshot.agents.find(a => a.role === 'lead' || !a.parentId) ?? snapshot.agents[0]
+    let needsYou = 0
+    let working = 0
+    for (const agent of snapshot.agents) {
+      if (agent.status === 'waiting_approval' || agent.status === 'waiting_input') needsYou++
+      if (lead && agent.id === lead.id) continue
+      const returning = agent.status === 'done' && latest.get(agent.id)?.delivery === 'delivered'
+      if (agent.status === 'running' || agent.status === 'thinking' || agent.status === 'background' || returning) {
+        working++
+      }
+    }
+    const leadActive = Boolean(lead && LIVE_AGENT_STATUSES.has(lead.status))
+    const isLive = isSnapshotLiveActive(snapshot)
+    const totalWorkers = Math.max(0, snapshot.agents.length - (lead ? 1 : 0))
+    const updatedAt = snapshot.updatedAt ?? session.lastActivityTime ?? 0
+    mapped.push({
+      session,
+      snapshot,
+      title: snapshot.title || teamTitle(session.label),
+      project: snapshot.project?.trim() || null,
+      isLive,
+      needsYou,
+      working,
+      leadActive,
+      totalWorkers,
+      updatedAt,
+    })
+  }
+
+  const allSessions = [...mapped].sort((a, b) => {
+    const waitDiff = Number(b.needsYou > 0) - Number(a.needsYou > 0)
+    if (waitDiff !== 0) return waitDiff
+    const activeDiff = Number(b.isLive) - Number(a.isLive)
+    if (activeDiff !== 0) return activeDiff
+    return b.updatedAt - a.updatedAt
+  })
+
+  const active = mapped.filter(entry => entry.isLive)
+  let ordered: BoardLiveEntry[]
+  if (prevSlotOrder.length > 0 && active.length > 0) {
+    const byId = new Map(active.map(entry => [entry.session.id, entry]))
+    ordered = []
+    for (const id of prevSlotOrder) {
+      const existing = byId.get(id)
+      if (existing) {
+        ordered.push(existing)
+        byId.delete(id)
+      }
+    }
+    const additions = [...byId.values()].sort((a, b) =>
+      (a.project ?? '').localeCompare(b.project ?? '') ||
+      a.session.startTime - b.session.startTime ||
+      a.session.id.localeCompare(b.session.id),
+    )
+    for (const add of additions) {
+      let insertAt = -1
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        if (sameRealProject(ordered[i].project, add.project)) {
+          insertAt = i + 1
+          break
+        }
+      }
+      if (insertAt >= 0) ordered.splice(insertAt, 0, add)
+      else ordered.push(add)
+    }
+  } else {
+    const groupKey = (entry: BoardLiveEntry) => {
+      const p = entry.project?.trim() ?? ''
+      return p && p.toLowerCase() !== 'no project' ? `proj:${p}` : `solo:${entry.session.id}`
+    }
+    const groups = new Map<string, BoardLiveEntry[]>()
+    for (const entry of active) {
+      const key = groupKey(entry)
+      const list = groups.get(key)
+      if (list) list.push(entry)
+      else groups.set(key, [entry])
+    }
+    const sortedGroups = [...groups.values()].map(list =>
+      list.sort((a, b) => a.session.startTime - b.session.startTime || a.session.id.localeCompare(b.session.id)),
+    )
+    sortedGroups.sort((a, b) => a[0].session.startTime - b[0].session.startTime || a[0].session.id.localeCompare(b[0].session.id))
+    ordered = sortedGroups.flat()
+  }
+
+  const isFallbackIdle = ordered.length === 0
+  let entries = ordered
+  if (isFallbackIdle && mapped.length > 0) {
+    const latestEntry = [...mapped].sort((a, b) => b.updatedAt - a.updatedAt)[0]
+    entries = [latestEntry]
+  }
+
+  const totalWorkingAgents = active.reduce((sum, entry) => sum + entry.working + (entry.leadActive ? 1 : 0), 0)
+  const totalNeedsYou = active.reduce((sum, entry) => sum + entry.needsYou, 0)
+  return {
+    entries,
+    allSessions,
+    slotOrder: isFallbackIdle ? [] : entries.map(entry => entry.session.id),
+    isFallbackIdle,
+    liveCount: active.length,
+    totalWorkingAgents,
+    totalNeedsYou,
+  }
+}
+
+interface LiveBoardTeamSectionProps {
+  entry: BoardLiveEntry
+  mission: MissionView
+  selectedAgentId: string | null
+  live: boolean
+  motion: AnimationMode
+  visible: boolean
+  atlas: CanvasImageSource | null
+  identitySlots: ReadonlyMap<string, number>
+  DesktopGraph: typeof DesktopMissionTree | typeof DesktopMissionDag
+  onSelectInSession: (sessionId: string, agentId: string | null) => void
+  onFocusSession: (sessionId: string) => void
+  showHeader: boolean
+}
+
+const LiveBoardTeamSection = memo(function LiveBoardTeamSection({
+  entry,
+  mission,
+  selectedAgentId,
+  live,
+  motion,
+  visible,
+  atlas,
+  identitySlots,
+  DesktopGraph,
+  onSelectInSession,
+  onFocusSession,
+  showHeader,
+}: LiveBoardTeamSectionProps) {
+  const onSelect = useCallback(
+    (id: string | null) => onSelectInSession(entry.session.id, id),
+    [entry.session.id, onSelectInSession],
+  )
+  const appearanceFor = useCallback(
+    (id: string) => {
+      const slot = identitySlots.get(officeKey(entry.session.id, id))
+      return slot === undefined ? undefined : officeAppearance(slot)
+    },
+    [identitySlots, entry.session.id],
+  )
+  const realProject = entry.project && entry.project.toLowerCase() !== 'no project' ? entry.project : null
+  const activeAgents = entry.working + (entry.leadActive ? 1 : 0)
+  const metaParts: string[] = []
+  if (entry.needsYou > 0) metaParts.push(`${entry.needsYou} needs you`)
+  else if (activeAgents > 0) metaParts.push(`${activeAgents} active`)
+  else metaParts.push(entry.totalWorkers > 0 ? `${entry.totalWorkers} settled` : 'idle')
+  const tone = entry.needsYou > 0 ? 'waiting' : entry.isLive ? 'working' : 'idle'
+
+  return (
+    <article className="af-board-live-team" data-flow-session={entry.session.id} data-live-team={entry.isLive || undefined}>
+      {showHeader && (
+        <header className="af-board-team-head">
+          <span className="af-board-team-dot" data-tone={tone} aria-hidden="true" />
+          {realProject && <span className="af-board-team-project">{realProject}</span>}
+          <span className="af-board-team-title" title={entry.title}>{entry.title}</span>
+          <span className="af-board-team-meta">{metaParts.join(' · ')}</span>
+          <button type="button" className="af-board-team-focus" onClick={() => onFocusSession(entry.session.id)} title={`Focus ${entry.title}`}>
+            Focus
+          </button>
+        </header>
+      )}
+      <DesktopGraph
+        embedded
+        hideAlert
+        mission={mission}
+        selected={selectedAgentId}
+        live={live}
+        motion={motion}
+        visible={visible}
+        atlas={atlas}
+        onSelect={onSelect}
+        appearanceFor={appearanceFor}
+      />
+    </article>
+  )
+})
+
 export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSession, teamSnapshots, health, transport, animationMode, visible = true, scope, onScope, pane, onPane, viewerControls, renderGraph, promptBar }: TeamWorkspaceProps) {
   const now = useClock(workspaceClockIntervalMs(pane, visible))
   const snapshot = selectedSessionId ? teamSnapshots[selectedSessionId] ?? null : null
@@ -384,7 +620,17 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
   const workspaceOptions = useRef<HTMLDetailsElement>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
   const [officeSelection, setOfficeSelection] = useState<{ sessionId: string; agentId: string } | null>(null)
+  const [boardViewMode, setBoardViewMode] = useState<'live' | 'focus'>('live')
+  const [boardMenuOpen, setBoardMenuOpen] = useState(false)
+  const [boardLiveSelection, setBoardLiveSelection] = useState<{ sessionId: string; agentId: string } | null>(null)
+  const [liveExpanded, setLiveExpanded] = useState<Set<string>>(() => new Set())
+  const boardSlotOrderRef = useRef<string[]>([])
+  const liveBoardScrollRef = useRef<HTMLElement>(null)
+  const closeBoardMenu = useCallback(() => setBoardMenuOpen(false), [])
+  const boardHudRef = useDismissOnOutside(boardMenuOpen, closeBoardMenu)
   const [focusRevealTick, setFocusRevealTick] = useState(0)
+  const teamSnapshotsRef = useRef(teamSnapshots)
+  teamSnapshotsRef.current = teamSnapshots
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.source !== window.parent) return
@@ -393,6 +639,9 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
       selections.current.set(data.sessionId, data.agentId)
       onSelectSession(data.sessionId)
       setSelectedAgentId(data.agentId)
+      setBoardLiveSelection({ sessionId: data.sessionId, agentId: data.agentId })
+      const focusedSnap = teamSnapshotsRef.current[data.sessionId]
+      if (focusedSnap && !isSnapshotLiveActive(focusedSnap)) setBoardViewMode('focus')
       setOfficeSelection({ sessionId: data.sessionId, agentId: data.agentId })
       setFocusRevealTick(tick => tick + 1)
     }
@@ -409,6 +658,61 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
     const slot=identitySlots.get(officeKey(sessionId,agentId))
     return avatarArt&&slot!==undefined?{atlas:avatarArt,slot}:undefined
   }
+  const boardLive = useMemo(
+    () => resolveBoardLiveSessions(sessions, teamSnapshots, boardSlotOrderRef.current),
+    [sessions, teamSnapshots],
+  )
+  boardSlotOrderRef.current = boardLive.slotOrder
+  const hasMultipleBoardSessions = boardLive.allSessions.length > 1
+  const boardLiveActive = pane === 'board' && boardViewMode === 'live' && hasMultipleBoardSessions
+  const liveEntriesData = useMemo(() => {
+    if (!boardLiveActive) return []
+    return boardLive.entries.map(entry => {
+      const snap = entry.snapshot
+      const teamView = buildTeamView(snap, scope, dismissed)
+      const shown = new Set(teamView.rows.map(row => row.agent.id))
+      const visible = new Set(snap.agents.filter(agent => shown.has(agent.id)).map(agent => agent.id))
+      const open = new Set<string>()
+      const prefix = `${snap.sessionId}\0`
+      for (const key of liveExpanded) {
+        if (key.startsWith(prefix)) open.add(key.slice(prefix.length))
+      }
+      const activeId = boardLiveSelection?.sessionId === snap.sessionId ? boardLiveSelection.agentId : null
+      const parents = new Map(snap.agents.map(agent => [agent.id, agent.parentId]))
+      for (let id = activeId ? parents.get(activeId) : null; id && !open.has(id); id = parents.get(id)) open.add(id)
+      const teamMission = buildMissionView(snap, visible, open)
+      return { entry, teamView, mission: teamMission }
+    })
+  }, [boardLiveActive, boardLive.entries, scope, dismissed, liveExpanded, boardLiveSelection])
+  const liveEntriesRef = useRef(liveEntriesData)
+  liveEntriesRef.current = liveEntriesData
+  const unifiedAttention = useMemo(() => {
+    if (!boardLiveActive) return null
+    let fallback: { sessionId: string; teamTitle: string; node: MissionNode } | null = null
+    for (const item of liveEntriesData) {
+      if (!item.mission) continue
+      const node = findAttention(item.mission)
+      if (!node) continue
+      if (node.attention === 'waiting') return { sessionId: item.entry.session.id, teamTitle: item.entry.title, node }
+      fallback ??= { sessionId: item.entry.session.id, teamTitle: item.entry.title, node }
+    }
+    return fallback
+  }, [boardLiveActive, liveEntriesData])
+  const browserLiveAttention = useMemo<AttentionItem[]>(() => {
+    if (desktopPortraits || !boardLiveActive) return []
+    const out: AttentionItem[] = []
+    for (const item of liveEntriesData) {
+      for (const att of item.teamView.attention) {
+        out.push({
+          ...att,
+          id: `${item.entry.session.id}:${att.id}`,
+          agentId: `${item.entry.session.id}\0${att.agentId}`,
+          title: `${item.entry.title} · ${att.title}`,
+        })
+      }
+    }
+    return out
+  }, [desktopPortraits, boardLiveActive, liveEntriesData])
   const mission = useMemo(() => {
     if (!snapshot) return undefined
     const visible = new Set(snapshot.agents.filter(agent => !hiddenIds.has(agent.id)).map(agent => agent.id))
@@ -424,6 +728,48 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
     setSelectedAgentId(id)
     if (selectedSessionId) selections.current.set(selectedSessionId, id)
   }
+  const selectInLiveSession = useCallback((sessionId: string, agentId: string | null) => {
+    if (agentId) {
+      const item = liveEntriesRef.current.find(entry => entry.entry.session.id === sessionId)
+      if (item?.mission?.nodes.get(agentId)?.collapsed) {
+        setLiveExpanded(previous => new Set(previous).add(`${sessionId}\0${agentId}`))
+      }
+      if (teamSnapshotsRef.current[sessionId]) selections.current.set(sessionId, agentId)
+    }
+    setBoardLiveSelection(agentId ? { sessionId, agentId } : null)
+  }, [])
+  const focusBoardSession = useCallback((sessionId: string) => {
+    onSelectSession(sessionId)
+    setBoardViewMode('focus')
+    setBoardMenuOpen(false)
+  }, [onSelectSession])
+  const switchToLive = () => {
+    if (selectedSessionId && selectedAgentId && teamSnapshots[selectedSessionId] && isSnapshotLiveActive(teamSnapshots[selectedSessionId])) {
+      setBoardLiveSelection({ sessionId: selectedSessionId, agentId: selectedAgentId })
+    }
+    setBoardViewMode('live')
+    setBoardMenuOpen(false)
+  }
+  const switchToFocus = () => {
+    if (boardLiveSelection) {
+      selections.current.set(boardLiveSelection.sessionId, boardLiveSelection.agentId)
+      if (boardLiveSelection.sessionId !== selectedSessionId) onSelectSession(boardLiveSelection.sessionId)
+      setSelectedAgentId(boardLiveSelection.agentId)
+    }
+    setBoardViewMode('focus')
+    setBoardMenuOpen(false)
+  }
+  const jumpLiveAttention = (target: { sessionId: string; node: MissionNode }) => {
+    selectInLiveSession(target.sessionId, target.node.id)
+    const container = liveBoardScrollRef.current
+    if (!container) return
+    const esc = (v: string) => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(v) : v.replace(/["\\]/g, '\\$&'))
+    const el = container.querySelector<HTMLElement>(
+      `[data-flow-session="${esc(target.sessionId)}"] [data-flow-node="${esc(target.node.id)}"]`,
+    )
+    el?.scrollIntoView({ behavior: prefersSmoothScroll(animationMode) ? 'smooth' : 'auto', block: 'center', inline: 'center' })
+    el?.focus({ preventScroll: true })
+  }
   // Stable callbacks keep the memoized desktop graph from re-rendering on every clock tick.
   const selectRef = useRef(select)
   selectRef.current = select
@@ -438,11 +784,139 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
     setSelectedAgentId(selectedSessionId ? selections.current.get(selectedSessionId) ?? null : null)
     if (list.current) list.current.scrollTop = selectedSessionId ? scrolls.current.get(selectedSessionId) ?? 0 : 0
   }, [selectedSessionId])
-  const detailSnapshot = office ? officeSelection ? teamSnapshots[officeSelection.sessionId] : null : snapshot
-  const detailAgentId = office ? officeSelection?.agentId : selectedAgentId
+  const detailSnapshot = office
+    ? (officeSelection ? teamSnapshots[officeSelection.sessionId] ?? null : null)
+    : boardLiveActive
+    ? (boardLiveSelection ? teamSnapshots[boardLiveSelection.sessionId] ?? null : null)
+    : snapshot
+  const detailAgentId = office
+    ? officeSelection?.agentId ?? null
+    : boardLiveActive
+    ? boardLiveSelection?.agentId ?? null
+    : selectedAgentId
   const selectedExists = Boolean(detailAgentId && detailSnapshot?.agents.some(agent => agent.id === detailAgentId))
   const dismiss = (id: string) => setDismissed(previous => new Set(previous).add(id))
-  const statuses = office ? officeSnapshots.flatMap(team => team.agents.map(agent => agent.status)) : snapshot?.agents.map(agent => agent.status) ?? []
+  const statuses = office
+    ? officeSnapshots.flatMap(team => team.agents.map(agent => agent.status))
+    : boardLiveActive
+    ? boardLive.entries.flatMap(entry => entry.snapshot.agents.map(agent => agent.status))
+    : snapshot?.agents.map(agent => agent.status) ?? []
+  const focusedBoardEntry = boardLive.allSessions.find(entry => entry.session.id === selectedSessionId) ?? boardLive.allSessions[0] ?? null
+  const boardHudDotColor = boardViewMode === 'live'
+    ? (boardLive.totalNeedsYou > 0 ? '#ffb338' : !boardLive.isFallbackIdle ? '#4fd1c5' : '#9b9380')
+    : (focusedBoardEntry?.needsYou ? '#ffb338' : focusedBoardEntry?.isLive ? '#4fd1c5' : '#9b9380')
+  const boardHudTitle = boardViewMode === 'live'
+    ? (boardLive.isFallbackIdle ? 'Live · Idle' : `Live · ${boardLive.liveCount} Working`)
+    : (focusedBoardEntry?.title ?? 'Select session')
+  const boardHud = hasMultipleBoardSessions ? (
+    <div className="af-board-hud" ref={boardHudRef}>
+      <div className="af-board-head">
+        <button
+          type="button"
+          className="af-board-session-trigger"
+          aria-expanded={boardMenuOpen}
+          aria-haspopup="listbox"
+          title={boardHudTitle}
+          onClick={() => setBoardMenuOpen(open => !open)}
+        >
+          <span className="af-board-dot" style={{ background: boardHudDotColor }} aria-hidden="true" />
+          <span className="af-board-trigger-title">{boardHudTitle}</span>
+          <span className="af-board-trigger-count">{boardLive.allSessions.length}</span>
+          <span className="af-board-caret" aria-hidden="true">{boardMenuOpen ? '▴' : '▾'}</span>
+        </button>
+        <ul className="af-board-stats" aria-label="Board summary">
+          {boardViewMode === 'live' ? (
+            <>
+              {boardLive.isFallbackIdle
+                ? <li style={{ color: '#b5ad98' }}><i style={{ background: '#9b9380' }} /><span>all idle · showing latest</span></li>
+                : <li style={{ color: '#4fd1c5' }}><i style={{ background: '#4fd1c5' }} /><span>{boardLive.liveCount} {boardLive.liveCount === 1 ? 'team working' : 'teams working'}</span></li>}
+              {boardLive.totalWorkingAgents > 0 && (
+                <li style={{ color: '#eebd76' }}><i style={{ background: '#eebd76' }} /><span>{boardLive.totalWorkingAgents} active</span></li>
+              )}
+              {boardLive.totalNeedsYou > 0 && (
+                <li style={{ color: '#ffb338' }}><i style={{ background: '#ffb338' }} /><span>{boardLive.totalNeedsYou} needs you</span></li>
+              )}
+            </>
+          ) : focusedBoardEntry && (
+            <>
+              {(focusedBoardEntry.working + (focusedBoardEntry.leadActive ? 1 : 0)) > 0
+                ? <li style={{ color: '#4fd1c5' }}><i style={{ background: '#4fd1c5' }} /><span>{focusedBoardEntry.working + (focusedBoardEntry.leadActive ? 1 : 0)} active</span></li>
+                : <li style={{ color: '#b5ad98' }}><i style={{ background: '#9b9380' }} /><span>{focusedBoardEntry.totalWorkers > 0 ? `${focusedBoardEntry.totalWorkers} settled` : 'idle'}</span></li>}
+              {focusedBoardEntry.needsYou > 0 && (
+                <li style={{ color: '#ffb338' }}><i style={{ background: '#ffb338' }} /><span>{focusedBoardEntry.needsYou} needs you</span></li>
+              )}
+            </>
+          )}
+        </ul>
+      </div>
+      <div className="af-board-actions">
+        <div className="af-board-view-switch" role="group" aria-label="Board view mode">
+          <button
+            type="button"
+            aria-pressed={boardViewMode === 'live'}
+            onClick={switchToLive}
+            title="Show all currently working sessions in Board"
+          >
+            Live
+          </button>
+          <button
+            type="button"
+            aria-pressed={boardViewMode === 'focus'}
+            onClick={switchToFocus}
+            title="Focus a single selected session"
+          >
+            Focus
+          </button>
+        </div>
+      </div>
+      {boardMenuOpen && (
+        <div className="af-board-dropdown" role="listbox" aria-label="Choose session">
+          <button
+            type="button"
+            role="option"
+            className="af-board-option"
+            aria-selected={boardViewMode === 'live'}
+            data-attention={boardLive.totalNeedsYou > 0 || undefined}
+            onClick={switchToLive}
+          >
+            <span className="af-board-dot" style={{ background: boardLive.isFallbackIdle ? '#9b9380' : '#4fd1c5' }} aria-hidden="true" />
+            <span className="af-board-option-title">Live · All Active Sessions</span>
+            <span className="af-board-option-meta" style={{ color: !boardLive.isFallbackIdle ? '#4fd1c5' : undefined }}>
+              {boardLive.isFallbackIdle ? 'idle' : `${boardLive.liveCount} working`}
+            </span>
+          </button>
+          {boardLive.allSessions.map(entry => {
+            const activeAgents = entry.working + (entry.leadActive ? 1 : 0)
+            const dotCol = entry.needsYou > 0 ? '#ffb338' : entry.isLive ? '#4fd1c5' : '#9b9380'
+            const metaText = entry.needsYou > 0
+              ? `${entry.needsYou} needs you`
+              : activeAgents > 0
+              ? `${activeAgents} active`
+              : entry.totalWorkers > 0
+              ? `${entry.totalWorkers} settled`
+              : 'idle'
+            return (
+              <button
+                key={entry.session.id}
+                type="button"
+                role="option"
+                className="af-board-option"
+                aria-selected={boardViewMode === 'focus' && entry.session.id === selectedSessionId}
+                data-attention={entry.needsYou > 0 || undefined}
+                onClick={() => focusBoardSession(entry.session.id)}
+              >
+                <span className="af-board-dot" style={{ background: dotCol }} aria-hidden="true" />
+                <span className="af-board-option-title">{entry.title}</span>
+                <span className="af-board-option-meta" style={{ color: entry.needsYou > 0 ? '#ffb338' : entry.isLive ? '#4fd1c5' : undefined }}>
+                  {metaText}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  ) : null
   const showGraph = pane === 'graph' && Boolean(snapshot)
   // The desktop graph is a vertical tree in a narrow area and a left-to-right DAG in a wide one.
   const [graphArea, wideGraph] = useWideGraph()
@@ -514,6 +988,7 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
               {!office && <ConnectionPill connection={connection} health={health} now={now} compact={widget} />}
               {!office && view && <AttentionPanel items={view.attention} onOpen={id => {
                 select(id)
+                if (snapshot) setBoardLiveSelection({ sessionId: snapshot.sessionId, agentId: id })
                 if (workspaceOptions.current) workspaceOptions.current.open = false
               }} onDismiss={dismiss} limit={widget ? 1 : 3} />}
             </div>
@@ -522,7 +997,7 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
       ) : (
       <header className={office ? "jv-bar of-header" : "jv-bar"}>
         {!office && <span className="jv-header-sweep" aria-hidden="true" />}
-        {!office && <TeamReactor statuses={statuses} active={office ? statuses.filter(status => ['running', 'thinking', 'background', 'waiting_approval', 'waiting_input'].includes(status)).length : view?.counts.active ?? 0} live={live} size={widget ? 46 : 76} />}
+        {!office && <TeamReactor statuses={statuses} active={office ? statuses.filter(status => ['running', 'thinking', 'background', 'waiting_approval', 'waiting_input'].includes(status)).length : boardLiveActive ? boardLive.totalWorkingAgents + boardLive.totalNeedsYou : view?.counts.active ?? 0} live={live} size={widget ? 46 : 76} />}
         <div className="jv-bar-main">
           <div className="jv-bar-row">
             {office ? <div className="jv-picker"><span className="jv-picker-title">Agent Office · {officeSnapshots.length} teams</span></div> : <TeamPicker sessions={sessions} selectedSessionId={selectedSessionId} onSelect={onSelectSession} snapshots={teamSnapshots} compact={widget} />}
@@ -552,37 +1027,119 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
         <strong>{connection.label}</strong> {connection.detail}{snapshot && connection.tone === 'down' ? ' Showing the last known team.' : ''}
       </div>}
 
-      {!desktopPortraits && !office && view && <AttentionPanel items={view.attention} onOpen={select} onDismiss={dismiss} limit={widget ? 1 : 3} />}
+      {!desktopPortraits && !office && (boardLiveActive
+        ? <AttentionPanel items={browserLiveAttention} onOpen={compound => {
+          const splitAt = compound.indexOf('\0')
+          if (splitAt > 0) selectInLiveSession(compound.slice(0, splitAt), compound.slice(splitAt + 1))
+        }} onDismiss={dismiss} limit={widget ? 1 : 3} />
+        : view && <AttentionPanel items={view.attention} onOpen={select} onDismiss={dismiss} limit={widget ? 1 : 3} />)}
 
       <main className="jv-main" data-detail={selectedExists&&!office} ref={graphArea}>
         {office ? <OfficeView snapshots={officeSnapshots} scope={scope} identitySlots={desktopPortraits?identitySlots:undefined} selectedKey={officeSelection ? officeKey(officeSelection.sessionId, officeSelection.agentId) : null}
           onSelect={(sessionId, agentId) => setOfficeSelection(previous => previous?.sessionId === sessionId && previous.agentId === agentId ? null : { sessionId, agentId })}
-          onOpenTeam={(sessionId, agentId) => { selections.current.set(sessionId, agentId); setSelectedAgentId(agentId); onSelectSession(sessionId); onPane('board') }}
+          onOpenTeam={(sessionId, agentId) => { selections.current.set(sessionId, agentId); setSelectedAgentId(agentId); setBoardViewMode('focus'); onSelectSession(sessionId); onPane('board') }}
           live={live} connection={connection} visible={visible} animationMode={animationMode} now={now}
           attentionCueTick={attentionCueTick} attentionNotify={attentionNotify} onToggleAttentionNotify={toggleAttentionNotify} focusRevealTick={focusRevealTick} /> : showGraph ? <div className="jv-graph">{renderGraph(selectedAgentId, select, hiddenIds, mission, live)}</div>
-          : desktopPortraits && mission ? (
-          // Desktop Board: the delegation flow as agent cards (vertical tree, or a DAG when wide).
+          : desktopPortraits && (boardLiveActive || mission) ? (
+          // Desktop Board: either all active sessions stacked live, or the focused session's delegation flow.
           <div className="jv-graph af-desktop-board-flow">
-            <DesktopGraph mission={mission} selected={selectedAgentId} live={live} motion={animationMode} visible={visible} atlas={avatarArt} onSelect={graphSelect} appearanceFor={graphAppearance}/>
+            {boardHud}
+            {boardLiveActive ? (
+              <section
+                className={`af-flow-scroll af-board-live-scroll${wideGraph ? ' af-dag af-board-live-dag' : ''}`}
+                ref={liveBoardScrollRef}
+                aria-label="Team relationships"
+                tabIndex={0}
+                data-animate={live && animationMode !== 'off'}
+                data-paused={!visible || undefined}
+              >
+                {unifiedAttention && (
+                  <div className="af-flow-alert" data-tone={unifiedAttention.node.attention} role="status">
+                    <span className="af-flow-alert-msg">
+                      <span className="af-flow-alert-badge" aria-hidden="true">!</span>
+                      <span className="af-flow-alert-text">
+                        <strong>{unifiedAttention.node.name}</strong> · {unifiedAttention.node.attention === 'waiting' ? humanStatus(unifiedAttention.node.statusLine) : 'Failed'}
+                        {liveEntriesData.length > 1 && <span className="af-board-alert-team"> ({unifiedAttention.teamTitle})</span>}
+                      </span>
+                    </span>
+                    <button type="button" className="af-flow-jump" onClick={() => jumpLiveAttention(unifiedAttention)}>Jump</button>
+                  </div>
+                )}
+                <div className="af-board-live-stack">
+                  {liveEntriesData.map(({ entry, mission: itemMission }) => itemMission && (
+                    <LiveBoardTeamSection
+                      key={entry.session.id}
+                      entry={entry}
+                      mission={itemMission}
+                      selectedAgentId={boardLiveSelection?.sessionId === entry.session.id ? boardLiveSelection.agentId : null}
+                      live={live}
+                      motion={animationMode}
+                      visible={visible}
+                      atlas={avatarArt}
+                      identitySlots={identitySlots}
+                      DesktopGraph={DesktopGraph}
+                      onSelectInSession={selectInLiveSession}
+                      onFocusSession={focusBoardSession}
+                      showHeader={hasMultipleBoardSessions}
+                    />
+                  ))}
+                </div>
+              </section>
+            ) : (
+              <DesktopGraph mission={mission!} selected={selectedAgentId} live={live} motion={animationMode} visible={visible} atlas={avatarArt} onSelect={graphSelect} appearanceFor={graphAppearance}/>
+            )}
           </div>
         ) : (
-          <div className="jv-board" ref={list} onScroll={event => { if (selectedSessionId) scrolls.current.set(selectedSessionId, event.currentTarget.scrollTop) }}>
-            {view ? (
-              <>
-                <ol className="jv-tree" aria-label="Team members">
-                  {view.rows.map((row, index) => <AgentRowCard key={row.agent.id} row={row} guides={guides[index]} selected={row.agent.id === selectedAgentId} live={live} now={now} compact={widget} desktop={desktopPortraits} portrait={portraitFor(snapshot!.sessionId,row.agent.id)} onSelect={id => select(id === selectedAgentId ? null : id)} />)}
-                </ol>
-                {scope === 'active' && view.hiddenFinished > 0 && (
-                  <button className="jv-more" onClick={() => onScope('session')}>{view.hiddenFinished} finished hidden · Show whole session</button>
-                )}
-                {scope === 'session' && widget && <button className="jv-more" onClick={() => onScope('active')}>Show active team only</button>}
-              </>
-            ) : <EmptyState connection={connection} hasSessions={sessions.length > 0} />}
+          <div className="jv-board-shell">
+            {boardHud}
+            <div className="jv-board" ref={list} onScroll={event => { if (selectedSessionId) scrolls.current.set(selectedSessionId, event.currentTarget.scrollTop) }}>
+              {boardLiveActive ? (
+                liveEntriesData.map(({ entry, teamView }) => {
+                  const teamGuides = treeGuides(teamView.rows.map(row => rowDepth(row, widget)))
+                  return (
+                    <section key={entry.session.id} className="jv-live-team" data-flow-session={entry.session.id}>
+                      <header className="jv-live-team-head">
+                        <span className="jv-dot" data-active={entry.isLive} aria-hidden="true" />
+                        <strong>{entry.title}</strong>
+                        {entry.project && entry.project.toLowerCase() !== 'no project' && <span className="jv-muted">{entry.project}</span>}
+                        <button type="button" className="af-board-team-focus" onClick={() => focusBoardSession(entry.session.id)}>Focus</button>
+                      </header>
+                      <ol className="jv-tree" aria-label={`Team members: ${entry.title}`}>
+                        {teamView.rows.map((row, index) => (
+                          <AgentRowCard
+                            key={row.agent.id}
+                            row={row}
+                            guides={teamGuides[index]}
+                            selected={boardLiveSelection?.sessionId === entry.session.id && row.agent.id === boardLiveSelection.agentId}
+                            live={live}
+                            now={now}
+                            compact={widget}
+                            desktop={desktopPortraits}
+                            portrait={portraitFor(entry.snapshot.sessionId, row.agent.id)}
+                            onSelect={id => selectInLiveSession(entry.session.id, boardLiveSelection?.sessionId === entry.session.id && id === boardLiveSelection.agentId ? null : id)}
+                          />
+                        ))}
+                      </ol>
+                    </section>
+                  )
+                })
+              ) : view ? (
+                <>
+                  <ol className="jv-tree" aria-label="Team members">
+                    {view.rows.map((row, index) => <AgentRowCard key={row.agent.id} row={row} guides={guides[index]} selected={row.agent.id === selectedAgentId} live={live} now={now} compact={widget} desktop={desktopPortraits} portrait={portraitFor(snapshot!.sessionId,row.agent.id)} onSelect={id => select(id === selectedAgentId ? null : id)} />)}
+                  </ol>
+                  {scope === 'active' && view.hiddenFinished > 0 && (
+                    <button className="jv-more" onClick={() => onScope('session')}>{view.hiddenFinished} finished hidden · Show whole session</button>
+                  )}
+                  {scope === 'session' && widget && <button className="jv-more" onClick={() => onScope('active')}>Show active team only</button>}
+                </>
+              ) : <EmptyState connection={connection} hasSessions={sessions.length > 0} />}
+            </div>
           </div>
         )}
         {!office && selectedExists && detailSnapshot && <DetailPanel snapshot={detailSnapshot} agentId={detailAgentId!} live={live} now={now} portrait={portraitFor(detailSnapshot.sessionId,detailAgentId!)}
-          onSelect={select}
-          onClose={() => select(null)} />}
+          onSelect={id => boardLiveActive ? selectInLiveSession(detailSnapshot.sessionId, id) : select(id)}
+          onClose={() => boardLiveActive ? setBoardLiveSelection(null) : select(null)} />}
       </main>
 
       {desktopPortraits&&promptBar?<div id="af-office-composer" hidden={office&&!officeComposerOpen}>{promptBar}</div>:promptBar}

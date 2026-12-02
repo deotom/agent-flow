@@ -186,3 +186,102 @@
 @keyframes af-eq { 0%, 100% { transform: scaleY(.28); } 50% { transform: scaleY(1); } }
 @keyframes af-type { 0%, 100% { transform: scaleX(.3); opacity: .55; } 50% { transform: scaleX(1); opacity: 1; } }
 @keyframes af-port { 0%, 100% { transform: var(--port-at) scale(.9); opacity: .65; } 50% { transform: var(--port-at) scale(1.45); opacity: 1; } }
+
+/* Board Live | Focus HUD & stacked multi-active-session container */
+.af-desktop-board-flow { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.af-desktop-board-flow > .af-flow-scroll { flex: 1 1 0; height: auto; min-height: 0; }
+
+.af-board-hud {
+  position: relative; z-index: 12; flex: none;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px;
+  padding: 7px 11px; background: #141613; border-bottom: 1px solid #262923;
+  color: #f2ead9; font-family: "Segoe UI Variable Text", "Segoe UI", "Leelawadee UI", system-ui, sans-serif;
+}
+.af-board-head { flex: 1 1 180px; min-width: 0; }
+.af-board-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+
+.jv-root .af-board-hud button.af-board-session-trigger {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 9px 3px 8px;
+  border: 1px solid #2c3028; border-radius: 7px; background: #191c17; color: #f2ead9;
+  font-size: 12.5px; font-weight: 600; line-height: 1.3; cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.jv-root .af-board-hud button.af-board-session-trigger:hover { border-color: rgba(238, 189, 118, .48); background: #20241d; }
+.jv-root .af-board-hud button.af-board-session-trigger[aria-expanded="true"] { border-color: rgba(238, 189, 118, .72); background: #23271f; }
+.af-board-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.af-board-trigger-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.af-board-trigger-count {
+  flex: none; padding: 1px 5px; border-radius: 4px; background: rgba(255, 255, 255, .06);
+  color: #b5ad98; font: 600 10px/1.2 "Cascadia Mono", Consolas, monospace;
+}
+.af-board-caret { flex: none; font-size: 10px; color: #b5ad98; }
+
+.af-board-stats {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  margin: 3px 0 0; padding: 0; list-style: none; font-size: 10.5px; font-weight: 600; line-height: 1.35;
+}
+.af-board-stats li { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.af-board-stats i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: none; }
+
+.af-board-view-switch {
+  display: inline-flex; gap: 2px; padding: 2px; background: #1c1f1a; border: 1px solid #2b2e26; border-radius: 7px;
+}
+.jv-root .af-board-view-switch button {
+  padding: 3px 7.5px; border-radius: 5px; font-size: 10.5px; font-weight: 600; line-height: 15px;
+  color: #b5ad98; white-space: nowrap; transition: background-color 140ms ease, color 140ms ease;
+}
+.jv-root .af-board-view-switch button:hover { color: #f2ead9; background: #262a23; }
+.jv-root .af-board-view-switch button[aria-pressed="true"] { background: #eebd76; color: #19160e; }
+
+.af-board-dropdown {
+  position: absolute; top: calc(100% + 4px); left: 10px; right: 10px; max-width: 380px; max-height: 300px;
+  overflow-y: auto; z-index: 30; padding: 4px; background: rgba(18, 20, 17, .98);
+  border: 1px solid #353930; border-radius: 9px; box-shadow: 0 12px 30px rgba(0, 0, 0, .58);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.jv-root .af-board-dropdown button.af-board-option {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid transparent; text-align: left; color: #d8d0be; font-size: 11.5px; font-weight: 500;
+  line-height: 1.3; cursor: pointer; transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.jv-root .af-board-dropdown button.af-board-option:hover { background: #222620; color: #f7eedb; }
+.jv-root .af-board-dropdown button.af-board-option[aria-selected="true"] {
+  background: rgba(238, 189, 118, .14); border-color: rgba(238, 189, 118, .35); color: #f7eedb; font-weight: 600;
+}
+.jv-root .af-board-dropdown button.af-board-option[data-attention="true"] { border-left: 2px solid #ffb338; }
+.af-board-option-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.af-board-option-meta { flex: none; font: 600 10px/1 "Cascadia Mono", Consolas, monospace; color: #9b9380; }
+
+.af-flow-embed { width: 100%; }
+.af-flow-embed .af-flow-canvas { padding: 10px 14px 16px; }
+.af-board-live-stack { display: flex; flex-direction: column; gap: 6px; padding-bottom: 20px; width: 100%; }
+.af-board-live-team { border-bottom: 1px solid #282b22; padding-bottom: 4px; }
+.af-board-live-team:last-child { border-bottom: 0; }
+.af-board-team-head {
+  display: flex; align-items: center; gap: 7px; max-width: 640px; margin: 0 auto; padding: 10px 14px 0;
+  min-width: 0;
+}
+.af-board-team-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: #8f8675; }
+.af-board-team-dot[data-tone="working"] { background: #4fd1c5; }
+.af-board-team-dot[data-tone="waiting"] { background: #ffb45e; }
+.af-board-team-project {
+  flex: none; padding: 1px 6px; border-radius: 4px; background: rgba(124, 200, 214, .12);
+  border: 1px solid rgba(124, 200, 214, .28); color: #9ee0ec;
+  font: 600 9.5px/1.3 "Cascadia Mono", Consolas, monospace; max-width: 115px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.af-board-team-title {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; font-weight: 650; color: var(--af-gold, #eebd76);
+}
+.af-board-team-meta {
+  flex: none; font: 600 10px/1 "Cascadia Mono", Consolas, monospace; color: var(--af-muted, #c6b89f);
+}
+.jv-root button.af-board-team-focus {
+  flex: none; padding: 2px 7px; border-radius: 5px; border: 1px solid #3c3a2e;
+  background: #23261e; color: #d8ccb4; font: 600 10px/1.3 "Segoe UI", system-ui, sans-serif;
+  cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.jv-root button.af-board-team-focus:hover { border-color: rgba(238, 189, 118, .6); background: #2d3025; color: #f3e8d2; }
+.af-board-alert-team { color: var(--af-muted); font-weight: 500; }
+.af-board-live-scroll [data-flow-node] { scroll-margin: 46px 18px 18px; }
