@@ -13,6 +13,7 @@ import type { TeamSnapshot } from '@/lib/team-types'
 import { formatModelName } from '@/lib/utils'
 import type { AnimationMode } from '@/lib/viewer-preferences'
 import {
+  BRAND_META,
   NEURAL_PALETTE,
   RUNTIME_COLORS,
   buildLiveCosmos,
@@ -80,6 +81,7 @@ interface Engine {
   overviewCards: OverviewSessionEntry[]
   overviewKey: string
   liveStates: Map<string, NeuralRenderState>
+  liveSlotOrder: string[]
   liveCosmos: LiveCosmosState | null
   liveSnapshotsRef: Record<string, TeamSnapshot> | null
   liveSessionsRef: SessionInfo[] | null
@@ -107,6 +109,7 @@ const createEngine = (): Engine => ({
   overviewCards: [],
   overviewKey: '',
   liveStates: new Map(),
+  liveSlotOrder: [],
   liveCosmos: null,
   liveSnapshotsRef: null,
   liveSessionsRef: null,
@@ -192,6 +195,10 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
           working: m.counts.working + m.counts.returning,
           total: m.counts.total,
           counts: m.counts,
+          leadActive: m.leadActive,
+          leadStatus: m.lead.status,
+          leadBrand: m.leadBrand,
+          project: m.project,
           hasMotion: m.hasMotion,
           updatedAt: snap.updatedAt ?? s.lastActivityTime ?? 0,
         }
@@ -304,7 +311,9 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
           engine.liveStates,
           engine.clock,
           animated,
+          engine.liveSlotOrder,
         )
+        engine.liveSlotOrder = engine.liveCosmos.slotOrder
         engine.liveViewportKey = vpKey
         engine.liveSessionsRef = curProps.sessions
         engine.liveSnapshotsRef = curProps.teamSnapshots
@@ -324,11 +333,13 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       hasMotion = cosmos.hasMotion
       hasMerges = cosmos.systems.some(s => s.state.merges.length > 0 || s.state.emerges.length > 0)
       pulsingCore = cosmos.systems.some(s => s.state.corePulse > 0.005)
+      const hasGlide = cosmos.systems.some(s => Math.hypot(s.state.cx - s.targetCx, s.state.cy - s.targetCy) > 0.5)
       const interval = neuralMotionInterval(hasMotion, {
         visible: isVisible,
         live: curProps.live,
         mode: curProps.animationMode,
         hasMerges,
+        animatingCamera: hasGlide,
         pulsingCore,
       })
       const motion: NeuralMotion = interval === null ? 'still' : curProps.animationMode === 'low' ? 'low' : 'full'
@@ -406,7 +417,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
 
     stepNeuralSimulation(state, dt * (curProps.animationSpeed ?? 1), motion, engine.hoverNodeId, curProps.selectedAgentId)
 
-    const backdropKey = `${pxW}x${pxH}|${state.cx.toFixed(1)},${state.cy.toFixed(1)}|${state.model.shell.r}|${state.model.solo}|${state.model.hasSubLeads}`
+    const backdropKey = `${pxW}x${pxH}|${state.cx.toFixed(1)},${state.cy.toFixed(1)}|${state.model.shell.r}|${state.model.solo}|${state.model.hasSubLeads}|${state.model.leadBrand}`
     if (engine.backdropKey !== backdropKey) {
       engine.backdrop = sizeCanvas(engine.backdrop, pxW, pxH)
       const bgCtx = engine.backdrop.getContext('2d')!
@@ -423,6 +434,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
         state.model.solo,
         state.model.hasSubLeads,
         state.narrow,
+        BRAND_META[state.model.leadBrand].primary,
       )
       engine.backdropKey = backdropKey
     }
@@ -751,24 +763,36 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
         failed += ch.counts.failed
         settled += ch.counts.settled
       }
+      const activeLeads = workingChips.filter(ch => ch.leadActive).length
       if (working) items.push({ key: 'working', label: `${working} working`, color: NEURAL_PALETTE.run })
+      else if (activeLeads > 0) items.push({
+        key: 'live-lead',
+        label: activeLeads === 1 ? 'lead working' : `${activeLeads} leads working`,
+        color: NEURAL_PALETTE.run,
+      })
       if (needsYou) items.push({ key: 'needsYou', label: `${needsYou} needs you`, color: NEURAL_PALETTE.ask })
       if (returning) items.push({ key: 'returning', label: `${returning} returning`, color: NEURAL_PALETTE.sent })
       if (failed) items.push({ key: 'failed', label: `${failed} failed`, color: NEURAL_PALETTE.fail })
       if (settled) items.push({ key: 'settled', label: `${settled} settled`, color: NEURAL_PALETTE.settle })
-      if (!items.length) items.push({ key: 'live-lead', label: `${workingChips.length} active lead`, color: NEURAL_PALETTE.run })
+      if (!items.length) items.push({ key: 'live-fallback', label: `${workingChips.length} active`, color: NEURAL_PALETTE.run })
       return items
     }
     if (viewMode === 'all' && sessionChips.length > 1) {
-      let working = 0, needsYou = 0, returning = 0, failed = 0, settled = 0
+      let working = 0, needsYou = 0, returning = 0, failed = 0, settled = 0, activeLeads = 0
       for (const ch of sessionChips) {
         working += ch.counts.working
         needsYou += ch.counts.needsYou
         returning += ch.counts.returning
         failed += ch.counts.failed
         settled += ch.counts.settled
+        if (ch.leadActive) activeLeads++
       }
       if (working) items.push({ key: 'working', label: `${working} working`, color: NEURAL_PALETTE.run })
+      else if (activeLeads > 0) items.push({
+        key: 'all-lead',
+        label: activeLeads === 1 ? '1 lead working' : `${activeLeads} leads working`,
+        color: NEURAL_PALETTE.run,
+      })
       if (needsYou) items.push({ key: 'needsYou', label: `${needsYou} needs you`, color: NEURAL_PALETTE.ask })
       if (returning) items.push({ key: 'returning', label: `${returning} returning`, color: NEURAL_PALETTE.sent })
       if (failed) items.push({ key: 'failed', label: `${failed} failed`, color: NEURAL_PALETTE.fail })
@@ -786,6 +810,11 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
     if (!hudModel) return []
     const c = hudModel.counts
     if (c.working) items.push({ key: 'working', label: `${c.working} working`, color: NEURAL_PALETTE.run })
+    else if (hudModel.leadActive && !c.needsYou && !c.returning) items.push({
+      key: 'lead-working',
+      label: hudModel.lead.status === 'thinking' ? 'lead thinking' : 'lead working',
+      color: NEURAL_PALETTE.run,
+    })
     if (c.needsYou) items.push({ key: 'needsYou', label: `${c.needsYou} needs you`, color: NEURAL_PALETTE.ask })
     if (c.returning) items.push({ key: 'returning', label: `${c.returning} returning`, color: NEURAL_PALETTE.sent })
     if (c.failed) items.push({ key: 'failed', label: `${c.failed} failed`, color: NEURAL_PALETTE.fail })
@@ -817,11 +846,13 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       n.kind === 'dust'
         ? n.status === 'failed'
           ? NEURAL_PALETTE.fail
+          : n.brand !== 'generic'
+          ? BRAND_META[n.brand].primary
           : n.runtime
           ? RUNTIME_COLORS[n.runtime]
           : NEURAL_PALETTE.settle
         : n.kind === 'lead'
-        ? NEURAL_PALETTE.lead
+        ? BRAND_META[n.brand].primary
         : statusColor(n.status)
     return { display: 'block' as const, left: `${Math.round(left)}px`, top: `${Math.round(top)}px`, borderColor: `${accent}88` }
   }, [hoveredTipNode, viewMode])
@@ -924,6 +955,8 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
                 ? `▲ ${chip.needsYou}`
                 : chip.counts.working > 0
                 ? `${chip.counts.working} working`
+                : chip.leadActive
+                ? (chip.leadStatus === 'thinking' ? 'lead thinking' : 'lead working')
                 : chip.counts.returning > 0
                 ? `${chip.counts.returning} returning`
                 : chip.counts.failed > 0 && !chip.counts.settled
@@ -933,7 +966,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
                 : 'idle'
               const metaColor = chip.needsYou > 0
                 ? NEURAL_PALETTE.ask
-                : chip.counts.working > 0
+                : chip.counts.working > 0 || chip.leadActive
                 ? NEURAL_PALETTE.run
                 : chip.counts.failed > 0 && !chip.counts.settled
                 ? NEURAL_PALETTE.fail
@@ -1012,11 +1045,13 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
               n.kind === 'dust'
                 ? n.status === 'failed'
                   ? NEURAL_PALETTE.fail
+                  : n.brand !== 'generic'
+                  ? BRAND_META[n.brand].primary
                   : n.runtime
                   ? RUNTIME_COLORS[n.runtime]
                   : NEURAL_PALETTE.settle
                 : n.kind === 'lead'
-                ? NEURAL_PALETTE.lead
+                ? BRAND_META[n.brand].primary
                 : statusColor(n.status)
             return (
               <>
@@ -1032,7 +1067,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
                   <div className="af-ns-tip-row">Reports to <span>{hoveredTipNode.parentName}</span></div>
                 )}
                 <div className="af-ns-tip-row">
-                  Runtime <span>{n.runtime ?? 'unknown'}</span>
+                  Runtime <span>{n.brand !== 'generic' ? BRAND_META[n.brand].label : (n.runtime ?? 'unknown')}</span>
                   {n.model ? <> · Model <span>{formatModelName(n.model)}</span></> : null}
                 </div>
                 <div className="af-ns-tip-row">Tool calls <span>{n.tools}</span></div>

@@ -8,6 +8,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import type { SessionInfo } from '../lib/bridge-types'
 import type { AgentRuntime, TeamAgentRow, TeamSnapshot, TeamTaskRow } from '../lib/team-types'
 import {
+  BRAND_META,
   NEURAL_PALETTE,
   buildLiveCosmos,
   buildNeuralModel,
@@ -19,14 +20,18 @@ import {
   hitNeuralNode,
   hitOverviewSession,
   layoutNeuralScene,
+  liveCosmosBridges,
   neuralMotionInterval,
   paintLiveCosmosBackdrop,
   paintNeuralBackdrop,
   renderLiveCosmosFrame,
   renderNeuralFrame,
   renderOverviewFrame,
+  resolveBrand,
+  sameRealProject,
   stepLiveCosmos,
   stepNeuralSimulation,
+  type NeuralBrand,
   type NeuralRenderState,
 } from '../components/agent-visualizer/canvas/neural-shell-engine'
 
@@ -404,13 +409,40 @@ describe('neural-shell-engine', () => {
         't3:idle2': makeTeam([makeLead({ status: 'idle' })], [], 't3:idle2', 'Idle 2'),
       }
 
-      // Filters strictly to working sessions when mixed with idle sessions.
+      // Filters strictly to working sessions when mixed with idle sessions and preserves stable spatial slots.
       const prevMap = new Map<string, NeuralRenderState>()
       const cosmos2 = buildLiveCosmos(sessions.slice(0, 3), allSnaps, { width: 1280, height: 760 }, prevMap, 1.0, true)
       assert.equal(cosmos2.systems.length, 2)
       assert.equal(cosmos2.isFallbackIdle, false)
       assert.equal(cosmos2.hasMotion, true)
-      assert.equal(cosmos2.systems[0].sessionId, 't3:w2', 'Needs-you working system should rank first')
+      assert.deepEqual(cosmos2.slotOrder, ['t3:w1', 't3:w2'], 'initial same-project sessions keep immutable startTime order without volatile jumping')
+
+      // Volatile updatedAt & working-count flips must NOT swap already-occupied slots!
+      const volatileSnaps: Record<string, TeamSnapshot> = {
+        ...allSnaps,
+        't3:w1': { ...allSnaps['t3:w1'], updatedAt: 500 },
+        't3:w2': { ...makeWorking('t3:w2', false), updatedAt: 999999 },
+      }
+      const cosmosLocked = buildLiveCosmos(sessions.slice(0, 3), volatileSnaps, { width: 1280, height: 760 }, prevMap, 1.2, true, cosmos2.slotOrder)
+      assert.deepEqual(cosmosLocked.slotOrder, ['t3:w1', 't3:w2'])
+
+      // New same-project session clusters adjacent to its sibling; different-project session appends.
+      const mixedProjSnaps: Record<string, TeamSnapshot> = {
+        ...volatileSnaps,
+        't3:w3': { ...makeWorking('t3:w3', false), project: 'quick-vendor' },
+        't3:w4': { ...makeWorking('t3:w4', false), project: 'AgentFlow' },
+      }
+      const cosmosAdd = buildLiveCosmos(
+        [sessions[1], sessions[2], sessions[4], sessions[3]],
+        mixedProjSnaps,
+        { width: 1280, height: 760 },
+        prevMap,
+        1.4,
+        true,
+        cosmosLocked.slotOrder,
+      )
+      assert.deepEqual(cosmosAdd.slotOrder, ['t3:w1', 't3:w2', 't3:w4', 't3:w3'])
+      assert.deepEqual(liveCosmosBridges(cosmosAdd), [[0, 1], [1, 2]], 'bridges connect same-project neighbors only, never AgentFlow -> quick-vendor')
 
       // Check non-overlapping orbits across N=2, 3, 4 on both portrait and landscape viewports.
       for (const n of [2, 3, 4]) {
@@ -445,19 +477,124 @@ describe('neural-shell-engine', () => {
       // Per-system hover braking & Live cosmos rendering / hit-testing invariants.
       for (let i = 0; i < 8; i++) stepLiveCosmos(cosmos2, 0.05, 'full', null, null)
       for (let i = 0; i < 12; i++) stepLiveCosmos(cosmos2, 0.05, 'full', { sessionId: 't3:w2', nodeId: 't3:w2-run' }, null)
-      assert.ok(cosmos2.systems[0].state.orbitVel < 0.02, 'hovered system must brake smoothly')
-      assert.ok(cosmos2.systems[1].state.orbitVel > 0.05, 'non-hovered working system must continue orbiting')
+      assert.ok(cosmos2.systems[1].state.orbitVel < 0.02, 'hovered system must brake smoothly')
+      assert.ok(cosmos2.systems[0].state.orbitVel > 0.05, 'non-hovered working system must continue orbiting')
 
       const bgCtx = document.createElement('canvas').getContext('2d')!
       paintLiveCosmosBackdrop(bgCtx, cosmos2)
       const pills = renderLiveCosmosFrame(liveCtx, cosmos2, 2.5, 'full', { sessionId: 't3:w2', nodeId: 't3:w2-run' }, null, 2)
       assert.ok(pills.length >= 1)
 
-      const s0Node = cosmos2.systems[0].state.model.byId.get('t3:w2-run')!
-      assert.deepEqual(hitLiveCosmos(cosmos2, s0Node.x, s0Node.y, pills), { sessionId: 't3:w2', nodeId: 't3:w2-run' })
+      const s0Node = cosmos2.systems[0].state.model.byId.get('t3:w1-run')!
+      assert.deepEqual(hitLiveCosmos(cosmos2, s0Node.x, s0Node.y, pills), { sessionId: 't3:w1', nodeId: 't3:w1-run' })
       const s1Lead = cosmos2.systems[1].state
-      assert.deepEqual(hitLiveCosmos(cosmos2, s1Lead.cx, s1Lead.cy, pills), { sessionId: 't3:w1', nodeId: 'lead' })
+      assert.deepEqual(hitLiveCosmos(cosmos2, s1Lead.cx, s1Lead.cy, pills), { sessionId: 't3:w2', nodeId: 'lead' })
 
+      assert.equal(liveRec.gradients, 0)
+      assert.equal(liveRec.maxShadowBlur, 0)
+      assert.ok(offscreens.length > 0 && offscreens.every(r => r.maxShadowBlur === 0))
+    })
+  })
+
+  it('enforces sameRealProject boundaries, resolves all AI brands (Lead + sub-agents), glides smoothly, and surfaces active Lead status', () => {
+    withMockDocument(offscreens => {
+      const liveRec: CanvasRecorder = { gradients: 0, maxShadowBlur: 0, texts: [], draws: 0 }
+      const liveCtx = createMockCanvasContext(liveRec)
+
+      // 1. Project bridge truth table
+      assert.equal(sameRealProject('quick-vendor', 'quick-vendor'), true)
+      assert.equal(sameRealProject('quick-vendor', 'AgentFlow'), false)
+      assert.equal(sameRealProject('No project', 'No project'), false)
+      assert.equal(sameRealProject(null, null), false)
+
+      // 2. Brand resolution across runtimes and model names (e.g. Grok where runtime is null)
+      assert.equal(resolveBrand('claude', null), 'claude')
+      assert.equal(resolveBrand('codex', 'gpt-6.1-sol'), 'codex')
+      assert.equal(resolveBrand('gemini', 'gemini-3.8-flash'), 'gemini')
+      assert.equal(resolveBrand(null, 'grok-4.7-build-fast'), 'grok')
+      assert.equal(resolveBrand('copilot', null), 'copilot')
+      assert.equal(resolveBrand('cursor', null), 'cursor')
+      assert.equal(resolveBrand(null, null), 'generic')
+
+      // 3. Render full frames across every AI brand for both Lead shells and outer sub-agents
+      const brands: Array<{ expected: NeuralBrand; runtime: AgentRuntime | null; model: string | null }> = [
+        { expected: 'claude', runtime: 'claude', model: 'claude-opus-5-5' },
+        { expected: 'codex', runtime: 'codex', model: 'gpt-6.1-sol' },
+        { expected: 'gemini', runtime: 'gemini', model: 'gemini-3.8-flash' },
+        { expected: 'grok', runtime: null, model: 'grok-4.7' },
+        { expected: 'copilot', runtime: 'copilot', model: 'copilot-chat' },
+        { expected: 'cursor', runtime: 'cursor', model: 'cursor-small' },
+        { expected: 'generic', runtime: null, model: null },
+      ]
+      for (const b of brands) {
+        const snap = makeTeam(
+          [
+            makeLead({ runtime: b.runtime, model: b.model, status: 'running' }),
+            makeAgent('d-1', { runtime: b.runtime, model: b.model, status: 'done' }),
+            makeAgent('w-act', {
+              runtime: b.runtime,
+              model: b.model,
+              status: 'running',
+              activities: [{ id: 'a1', type: 'command_execution', toolName: null, title: 'build', startedAt: 1 }],
+            }),
+            makeAgent('w-think', { runtime: b.runtime, model: b.model, status: 'thinking' }),
+            makeAgent('w-sent', { runtime: b.runtime, model: b.model, status: 'done' }),
+          ],
+          [
+            makeTask('d-1', { delivery: 'received' }),
+            makeTask('w-act', { status: 'working', delivery: 'none' }),
+            makeTask('w-think', { status: 'working', delivery: 'none' }),
+            makeTask('w-sent', { status: 'done', delivery: 'delivered' }),
+          ],
+          `t3:brand-${b.expected}`,
+          BRAND_META[b.expected].label,
+        )
+        const model = buildNeuralModel(snap)
+        assert.equal(model.leadBrand, b.expected)
+        assert.equal(model.shell.brand, b.expected)
+        const st = layoutNeuralScene(model, { width: 800, height: 600 })
+        renderNeuralFrame(liveCtx, st, 2.5, 'full', 'w-act', null, 2)
+      }
+
+      // 4. Smooth anchor glide when working system count shifts from 2 -> 3
+      const prevStates = new Map<string, NeuralRenderState>()
+      const sess3: SessionInfo[] = [
+        { id: 't3:s1', label: 'S1', status: 'active', startTime: 1, lastActivityTime: 10 },
+        { id: 't3:s2', label: 'S2', status: 'active', startTime: 2, lastActivityTime: 20 },
+        { id: 't3:s3', label: 'S3', status: 'active', startTime: 3, lastActivityTime: 30 },
+      ]
+      const soloSettledSnap = (id: string, proj: string): TeamSnapshot => ({
+        ...makeTeam(
+          [
+            makeLead({ status: 'running' }),
+            ...Array.from({ length: 7 }, (_, i) => makeAgent(`${id}-d${i}`, { status: 'done' })),
+          ],
+          Array.from({ length: 7 }, (_, i) => makeTask(`${id}-d${i}`, { delivery: 'received' })),
+          id,
+          id,
+        ),
+        project: proj,
+      })
+      const snaps3: Record<string, TeamSnapshot> = {
+        't3:s1': soloSettledSnap('t3:s1', 'quick-vendor'),
+        't3:s2': soloSettledSnap('t3:s2', 'quick-vendor'),
+        't3:s3': soloSettledSnap('t3:s3', 'AgentFlow'),
+      }
+      assert.equal(buildNeuralModel(snaps3['t3:s1']).leadActive, true)
+      assert.equal(buildNeuralModel(snaps3['t3:s1']).hasMotion, true)
+
+      const cBefore = buildLiveCosmos(sess3.slice(0, 2), snaps3, { width: 380, height: 900 }, prevStates, 1.0, true)
+      const oldY = cBefore.systems[0].state.cy
+      const cAfter = buildLiveCosmos(sess3, snaps3, { width: 380, height: 900 }, prevStates, 1.1, true, cBefore.slotOrder)
+      assert.equal(cAfter.systems[0].state.cy, oldY, 'expanding cosmos must start from previous anchor before gliding')
+      assert.notEqual(cAfter.systems[0].targetCy, oldY)
+      stepLiveCosmos(cAfter, 0.05, 'full', null, null)
+      assert.ok(Math.abs(cAfter.systems[0].state.cy - cAfter.systems[0].targetCy) < Math.abs(oldY - cAfter.systems[0].targetCy))
+      for (let i = 0; i < 40; i++) stepLiveCosmos(cAfter, 0.05, 'full', null, null)
+      assert.equal(cAfter.systems[0].state.cy, cAfter.systems[0].targetCy)
+
+      renderLiveCosmosFrame(liveCtx, cAfter, 3.0, 'full', null, null, 2)
+      assert.ok(liveRec.texts.some(t => t.includes('lead working')), 'active Lead with 0 active children must show lead working subtitle')
       assert.equal(liveRec.gradients, 0)
       assert.equal(liveRec.maxShadowBlur, 0)
       assert.ok(offscreens.length > 0 && offscreens.every(r => r.maxShadowBlur === 0))
@@ -603,6 +740,31 @@ describe('NeuralShellGraph SSR & CSS guards', () => {
     assert.doesNotMatch(singleHtml, /af-ns-session-trigger/)
     assert.doesNotMatch(singleHtml, /af-ns-view-switch/)
     assert.doesNotMatch(singleHtml, /af-ns-jump/)
+
+    const soloSettledLeadSnap = makeTeam(
+      [makeLead({ status: 'running' }), makeAgent('d-1', { status: 'done' })],
+      [makeTask('d-1', { delivery: 'received' })],
+      't3:lead-only',
+      'Lead Only Team',
+    )
+    const leadOnlyHtml = renderToStaticMarkup(
+      <NeuralShellGraph
+        sessions={[
+          { id: 't3:lead-only', label: 'Lead Only Team', status: 'active', startTime: 3, lastActivityTime: 20 },
+          sessions[1],
+        ]}
+        selectedSessionId="t3:lead-only"
+        onSelectSession={() => {}}
+        teamSnapshots={{ 't3:lead-only': soloSettledLeadSnap, 't3:s2': idleSnap }}
+        live
+        visible
+        animationMode="full"
+        selectedAgentId={null}
+        onSelect={() => {}}
+      />,
+    )
+    assert.match(leadOnlyHtml, /Live · 1 Working/)
+    assert.match(leadOnlyHtml, /lead working/)
   })
 
   it('keeps CSS free of prefers-reduced-motion media overrides and CSS keyframe loops', () => {

@@ -35,6 +35,39 @@ export type NeuralStatus =
 
 export type NeuralActivity = 'command' | 'edit' | 'search' | 'compacting' | 'tool' | null
 export type NeuralMotion = 'full' | 'low' | 'still'
+export type NeuralBrand = 'claude' | 'codex' | 'gemini' | 'grok' | 'copilot' | 'cursor' | 'generic'
+
+export interface NeuralBrandMeta {
+  primary: string
+  secondary: string
+  label: string
+  shortLabel: string
+}
+
+export const BRAND_META: Record<NeuralBrand, NeuralBrandMeta> = {
+  claude: { primary: '#f0b356', secondary: '#ffd896', label: 'Claude', shortLabel: 'CLAUDE' },
+  codex: { primary: '#5ea4ff', secondary: '#a8d4ff', label: 'GPT / Codex', shortLabel: 'GPT' },
+  gemini: { primary: '#4de0d2', secondary: '#a992ff', label: 'Gemini', shortLabel: 'GEMINI' },
+  grok: { primary: '#e8ecf4', secondary: '#ff7a45', label: 'Grok', shortLabel: 'GROK' },
+  copilot: { primary: '#7ed48c', secondary: '#b8f0c2', label: 'Copilot', shortLabel: 'COPILOT' },
+  cursor: { primary: '#c978ff', secondary: '#e4b8ff', label: 'Cursor', shortLabel: 'CURSOR' },
+  generic: { primary: '#f4be62', secondary: '#fff2cc', label: 'Agent', shortLabel: 'AGENT' },
+}
+
+/** Resolve recognizable AI brand from T3 runtime or reported model ID (never guessed from display name). */
+export function resolveBrand(runtime: AgentRuntime | null, model: string | null): NeuralBrand {
+  if (runtime === 'claude' || runtime === 'codex' || runtime === 'gemini' || runtime === 'copilot' || runtime === 'cursor') {
+    return runtime
+  }
+  const m = (model ?? '').toLowerCase()
+  if (/claude|opus|sonnet|haiku/.test(m)) return 'claude'
+  if (/gpt|codex|\bo[134]\b/.test(m)) return 'codex'
+  if (/gemini|antigravity/.test(m)) return 'gemini'
+  if (/grok/.test(m)) return 'grok'
+  if (/copilot/.test(m)) return 'copilot'
+  if (/cursor/.test(m)) return 'cursor'
+  return 'generic'
+}
 
 export const NEURAL_PALETTE = {
   bgTop: '#121411',
@@ -91,6 +124,7 @@ export interface NeuralNode {
   kind: 'lead' | 'sub' | 'worker' | 'dust'
   name: string
   runtime: AgentRuntime | null
+  brand: NeuralBrand
   model: string | null
   status: NeuralStatus
   act: NeuralActivity
@@ -174,6 +208,7 @@ export interface NeuralShellMote {
 
 export interface NeuralShellGeometry {
   r: number
+  brand: NeuralBrand
   verts: NeuralNode[]
   edges: NeuralShellEdge[]
   spokes: NeuralNode[]
@@ -195,6 +230,8 @@ export interface NeuralModel {
   title: string
   project: string | null
   lead: NeuralNode
+  leadActive: boolean
+  leadBrand: NeuralBrand
   nodes: NeuralNode[]
   byId: Map<string, NeuralNode>
   live: NeuralNode[]
@@ -385,12 +422,48 @@ function fibUnit(index: number, count: number, seed: string): [number, number, n
   return [Math.cos(theta) * r * amp, y * amp, Math.sin(theta) * r * amp]
 }
 
-export function buildShellGeometry(dust: NeuralNode[], solo: boolean, radius = 90): NeuralShellGeometry {
+/** Deform Fibonacci unit coordinates cleanly per Lead brand so 3D shells carry distinct silhouettes. */
+function shapeUnitByBrand(ux: number, uy: number, uz: number, brand: NeuralBrand): [number, number, number] {
+  if (brand === 'codex') {
+    const sect = Math.PI / 3
+    const ang = Math.atan2(uz, ux)
+    const aMod = ((ang % sect) + sect) % sect - sect * 0.5
+    const hex = clamp(0.9 / Math.cos(aMod), 0.86, 1.04)
+    const yFacet = Math.sign(uy) * Math.pow(Math.abs(uy), 0.8) * 0.96
+    return [ux * hex, yFacet, uz * hex]
+  }
+  if (brand === 'gemini') {
+    const peak = Math.max(Math.abs(ux), Math.abs(uy), Math.abs(uz))
+    const starScale = 0.8 + 0.3 * peak * peak
+    return [ux * starScale, uy * starScale, uz * starScale]
+  }
+  if (brand === 'grok') {
+    return [ux * 0.92, uy * 0.92, uz * 0.92]
+  }
+  if (brand === 'copilot') {
+    return [ux * 1.1, uy * 0.86, uz * 0.96]
+  }
+  if (brand === 'cursor') {
+    const p4 = Math.pow(ux, 4) + Math.pow(uy, 4) + Math.pow(uz, 4)
+    const boxScale = 0.96 / Math.pow(Math.max(1e-4, p4), 0.14)
+    return [ux * boxScale, uy * boxScale, uz * boxScale]
+  }
+  return [ux, uy, uz]
+}
+
+export function buildShellGeometry(
+  dust: NeuralNode[],
+  solo: boolean,
+  radius = 90,
+  brand: NeuralBrand = 'generic',
+): NeuralShellGeometry {
   const verts: NeuralNode[] = []
+  const bMeta = BRAND_META[brand]
   if (solo) {
     const decorCount = 22
     for (let i = 0; i < decorCount; i++) {
-      const [ux, uy, uz] = fibUnit(i, decorCount, `solo${i}`)
+      const [rawX, rawY, rawZ] = fibUnit(i, decorCount, `solo${i}`)
+      const [ux, uy, uz] = shapeUnitByBrand(rawX, rawY, rawZ, brand)
       const rt = RUNTIME_ORDER[i % 2 ? 1 : 3]
       verts.push({
         id: `_decor${i}`,
@@ -399,6 +472,7 @@ export function buildShellGeometry(dust: NeuralNode[], solo: boolean, radius = 9
         kind: 'dust',
         name: '',
         runtime: rt,
+        brand,
         model: null,
         status: 'received',
         act: null,
@@ -426,7 +500,7 @@ export function buildShellGeometry(dust: NeuralNode[], solo: boolean, radius = 9
         vy: uy * radius,
         vz: uz * radius,
         z: 0,
-        color: i % 3 === 0 ? NEURAL_PALETTE.lead : NEURAL_PALETTE.run,
+        color: i % 3 === 0 ? bMeta.primary : i % 3 === 1 ? bMeta.secondary : NEURAL_PALETTE.run,
         tw: 1.0 + (i % 4) * 0.4,
         ph: i * 1.1,
       })
@@ -438,7 +512,8 @@ export function buildShellGeometry(dust: NeuralNode[], solo: boolean, radius = 9
       return ra !== rb ? ra - rb : a.order - b.order
     })
     ordered.forEach((d, idx) => {
-      const [ux, uy, uz] = fibUnit(idx, ordered.length, `${d.id}sh`)
+      const [rawX, rawY, rawZ] = fibUnit(idx, ordered.length, `${d.id}sh`)
+      const [ux, uy, uz] = shapeUnitByBrand(rawX, rawY, rawZ, brand)
       d.kind = 'dust'
       d.ux = ux
       d.uy = uy
@@ -446,7 +521,11 @@ export function buildShellGeometry(dust: NeuralNode[], solo: boolean, radius = 9
       d.vx = ux * radius
       d.vy = uy * radius
       d.vz = uz * radius
-      d.color = d.status === 'failed' ? NEURAL_PALETTE.fail : d.runtime ? RUNTIME_COLORS[d.runtime] : NEURAL_PALETTE.settle
+      d.color = d.status === 'failed'
+        ? NEURAL_PALETTE.fail
+        : d.brand !== 'generic'
+        ? BRAND_META[d.brand].primary
+        : NEURAL_PALETTE.settle
       d.tw = d.status === 'failed' ? 1.8 : hash01(`${d.id}tw`) < 0.36 ? 1.2 + hash01(`${d.id}tv`) * 1.4 : 0
       d.ph = hash01(`${d.id}ph`) * TAU
       d.r = 5
@@ -518,10 +597,10 @@ export function buildShellGeometry(dust: NeuralNode[], solo: boolean, radius = 9
     spd: (idx % 2 === 0 ? 1 : -1) * (1.25 + moteRand() * 1.65),
     ph: moteRand() * TAU,
     rF: 0.86 + moteRand() * 0.3,
-    col: idx % 5 === 0 ? NEURAL_PALETTE.lead : idx % 3 === 0 ? NEURAL_PALETTE.think : NEURAL_PALETTE.run,
+    col: idx % 5 === 0 ? bMeta.primary : idx % 3 === 0 ? NEURAL_PALETTE.think : NEURAL_PALETTE.run,
   }))
 
-  return { r: radius, verts, edges, spokes, chords, motes }
+  return { r: radius, brand, verts, edges, spokes, chords, motes }
 }
 
 export function scaleShellGeometry(shell: NeuralShellGeometry, radius: number): void {
@@ -552,6 +631,7 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
     const status = mapAgentStatus(agent, task, isLead)
     const { act, label } = mapActivity(agent.activities)
     const orderVal = agent.completedAt ?? agent.updatedAt ?? agent.startedAt ?? idx
+    const brand = resolveBrand(agent.runtime, agent.model)
     const node: NeuralNode = {
       id: agent.id,
       parentId: isLead ? null : (agent.parentId ?? leadAgent?.id ?? null),
@@ -559,6 +639,7 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
       kind: isLead ? 'lead' : 'worker',
       name: agent.name,
       runtime: agent.runtime,
+      brand,
       model: agent.model,
       status,
       act,
@@ -585,7 +666,7 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
       vy: 0,
       vz: 0,
       z: 0,
-      color: isLead ? NEURAL_PALETTE.lead : statusColor(status),
+      color: isLead ? BRAND_META[brand].primary : statusColor(status),
       tw: 0,
       ph: hash01(`${agent.id}ph`) * TAU,
     }
@@ -601,6 +682,7 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
       kind: 'lead',
       name: snapshot.title || teamTitle(snapshot.sessionId),
       runtime: 'claude',
+      brand: 'generic',
       model: null,
       status: 'idle',
       act: null,
@@ -689,7 +771,8 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
   }
 
   const solo = rawNodes.length <= 1
-  const shell = buildShellGeometry(dust, solo, solo || dust.length >= 24 ? 96 : 64)
+  const leadBrand = lead.brand
+  const shell = buildShellGeometry(dust, solo, solo || dust.length >= 24 ? 96 : 64, leadBrand)
 
   const links: NeuralLink[] = []
   for (const n of live) {
@@ -719,7 +802,7 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
       bend: 0.1 + hash01(`${n.id}c`) * 0.09,
       kind,
       color: statusColor(st),
-      period: kind === 'return' ? 2.8 : kind === 'think' ? 7.2 + hash01(n.id) * 2 : 5.4 + hash01(n.id) * 2.2,
+      period: kind === 'return' ? 1.65 : kind === 'think' ? 3.2 + hash01(n.id) * 0.9 : 2.2 + hash01(n.id) * 0.85,
       phase: hash01(`${n.id}ph`) * 8,
       seed: hash01(`${n.id}sd`),
     })
@@ -727,13 +810,16 @@ export function buildNeuralModel(snapshot: TeamSnapshot): NeuralModel {
 
   const needsYouNodes = live.filter(n => n.id !== lead.id && isAskStatus(n.status))
   const hasSubLeads = live.some(n => n.kind === 'sub')
-  const hasMotion = isMovingStatus(lead.status) || live.some(n => n.id !== lead.id && isMovingStatus(n.status))
+  const leadActive = isMovingStatus(lead.status)
+  const hasMotion = leadActive || live.some(n => n.id !== lead.id && isMovingStatus(n.status))
 
   return {
     sessionId: snapshot.sessionId,
     title: snapshot.title || teamTitle(snapshot.sessionId),
     project: snapshot.project ?? null,
     lead,
+    leadActive,
+    leadBrand,
     nodes: rawNodes,
     byId,
     live,
@@ -973,7 +1059,11 @@ export function detectSettledTransitions(
       startY: sy,
       startR: prevNode.r,
       startCol: statusColor(prevNode.status),
-      rtCol: nextNode.status === 'failed' ? NEURAL_PALETTE.fail : nextNode.runtime ? RUNTIME_COLORS[nextNode.runtime] : NEURAL_PALETTE.settle,
+      rtCol: nextNode.status === 'failed'
+        ? NEURAL_PALETTE.fail
+        : nextNode.brand !== 'generic'
+        ? BRAND_META[nextNode.brand].primary
+        : NEURAL_PALETTE.settle,
       p: 0,
       newEdges: [],
     }
@@ -1123,8 +1213,8 @@ function pinS(color: string, dpr: number): Sprite {
   })
 }
 
-function rayS(dpr: number): Sprite {
-  return offscreenSprite('rayCore', 220, 220, dpr, (g, s) => {
+function rayS(color: string, dpr: number): Sprite {
+  return offscreenSprite(`ray:${color}`, 220, 220, dpr, (g, s) => {
     const c = s / 2, R = prng(42)
     g.lineCap = 'round'
     for (let i = 0; i < 36; i++) {
@@ -1134,8 +1224,8 @@ function rayS(dpr: number): Sprite {
       const dx = Math.cos(ang), dy = Math.sin(ang)
       const gr = g.createLinearGradient(c, c, c + dx * len, c + dy * len)
       gr.addColorStop(0, rgba('#fff7df', maj ? 0.88 : 0.52))
-      gr.addColorStop(0.35, rgba(NEURAL_PALETTE.lead, maj ? 0.38 : 0.18))
-      gr.addColorStop(1, rgba(NEURAL_PALETTE.lead, 0))
+      gr.addColorStop(0.35, rgba(color, maj ? 0.38 : 0.18))
+      gr.addColorStop(1, rgba(color, 0))
       g.strokeStyle = gr
       g.lineWidth = maj ? 1.15 : 0.7
       g.beginPath()
@@ -1150,17 +1240,23 @@ function labelSprite(n: NeuralNode, narrow: boolean, dpr: number): Sprite {
   const ask = isAskStatus(n.status)
   const lead = n.kind === 'lead'
   const statusStr = neuralStatusText(n)
-  const key = `${n.id}|${n.name}|${n.status}|${statusStr}|${narrow}|${dpr}`
+  const key = `${n.id}|${n.name}|${n.brand}|${n.status}|${statusStr}|${narrow}|${dpr}`
   const cached = labelSpriteCache.get(key)
   if (cached) return cached
 
-  const col = n.kind === 'dust' ? (n.runtime ? RUNTIME_COLORS[n.runtime] : NEURAL_PALETTE.settle) : lead ? NEURAL_PALETTE.lead : statusColor(n.status)
+  const bMeta = BRAND_META[n.brand]
+  const col = n.kind === 'dust'
+    ? (n.status === 'failed' ? NEURAL_PALETTE.fail : n.brand !== 'generic' ? bMeta.primary : NEURAL_PALETTE.settle)
+    : lead
+    ? bMeta.primary
+    : statusColor(n.status)
   const fName = `600 ${narrow ? 10.5 : 11}px ${SANS}`
   const fStat = `600 ${narrow ? 7.5 : 8.5}px ${MONO}`
   const maxW = lead ? (narrow ? 160 : 220) : narrow ? 116 : 168
 
   const name = fitText(n.name, fName, maxW)
-  const prefix = lead ? '◆ LEAD · ' : ask ? '▲ ' : n.status === 'failed' ? '× ' : '● '
+  const brandTag = n.brand !== 'generic' ? `${bMeta.shortLabel} · ` : ''
+  const prefix = lead ? `◆ ${brandTag}` : ask ? '▲ ' : n.status === 'failed' ? '× ' : `● ${brandTag}`
   const st = (prefix + statusStr).toUpperCase()
   const nw = measure(name, fName)
   const sw = measure(st, fStat)
@@ -1229,6 +1325,7 @@ export function paintNeuralBackdrop(
   solo: boolean,
   hasSubLeads: boolean,
   narrow: boolean,
+  leadBrandColor: string = NEURAL_PALETTE.lead,
 ): void {
   const M = Math.max(width, height)
   const bg = g.createLinearGradient(0, 0, 0, height)
@@ -1237,6 +1334,16 @@ export function paintNeuralBackdrop(
   bg.addColorStop(1, NEURAL_PALETTE.bgBot)
   g.fillStyle = bg
   g.fillRect(0, 0, width, height)
+
+  const auraRad = Math.max(shellR * 2.15, 110)
+  const aura = g.createRadialGradient(cx, cy, 4, cx, cy, auraRad)
+  aura.addColorStop(0, rgba(leadBrandColor, 0.08))
+  aura.addColorStop(0.55, rgba(leadBrandColor, 0.02))
+  aura.addColorStop(1, 'rgba(0,0,0,0)')
+  g.fillStyle = aura
+  g.beginPath()
+  g.arc(cx, cy, auraRad, 0, TAU)
+  g.fill()
 
   const step = 24
   for (let y = 18; y < height - 10; y += step) {
@@ -1372,6 +1479,374 @@ function projectMotePoint(
   return [cx + x3 * persp, cy + y3 * persp, z2 / Math.max(1, shellR)]
 }
 
+function traceRegularPolygon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  sides: number,
+  rot = 0,
+): void {
+  ctx.beginPath()
+  for (let i = 0; i < sides; i++) {
+    const a = rot + (i * TAU) / sides
+    const px = cx + Math.cos(a) * r
+    const py = cy + Math.sin(a) * r
+    if (i === 0) ctx.moveTo(px, py)
+    else ctx.lineTo(px, py)
+  }
+  ctx.closePath()
+}
+
+function traceAstroid(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  cuspRatio = 0.24,
+  rot = 0,
+): void {
+  const cuspR = r * cuspRatio
+  ctx.beginPath()
+  for (let i = 0; i < 4; i++) {
+    const a0 = rot + (i * TAU) / 4
+    const aMid = a0 + Math.PI / 4
+    const a1 = rot + ((i + 1) * TAU) / 4
+    const x0 = cx + Math.cos(a0) * r, y0 = cy + Math.sin(a0) * r
+    const mx = cx + Math.cos(aMid) * cuspR, my = cy + Math.sin(aMid) * cuspR
+    const x1 = cx + Math.cos(a1) * r, y1 = cy + Math.sin(a1) * r
+    if (i === 0) ctx.moveTo(x0, y0)
+    ctx.quadraticCurveTo(mx, my, x1, y1)
+  }
+  ctx.closePath()
+}
+
+function drawShellGyroRings(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  shell: NeuralShellGeometry,
+  T: number,
+  live: boolean,
+  shellDim: number,
+): void {
+  const { brand, r } = shell
+  const meta = BRAND_META[brand]
+
+  if (brand === 'codex') {
+    const rings = [
+      [0.98, 0.14, 0.14, meta.primary, false],
+      [1.05, -0.19, 0.11, meta.secondary, true],
+      [1.11, 0.25, 0.085, NEURAL_PALETTE.run, false],
+    ] as const
+    for (const [radF, spin, alpha, col, dashed] of rings) {
+      const breath = live ? 1 + 0.03 * Math.sin(T * 1.5 + radF * 6) : 1
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.rotate((live ? T * spin : 0.25 * radF))
+      ctx.scale(1, 0.54)
+      ctx.strokeStyle = col
+      ctx.lineWidth = 0.72
+      if (dashed) ctx.setLineDash([4, 5])
+      ctx.globalAlpha = alpha * shellDim
+      traceRegularPolygon(ctx, 0, 0, r * radF * breath, 6, 0)
+      ctx.stroke()
+      if (dashed) ctx.setLineDash([])
+      ctx.restore()
+    }
+    return
+  }
+
+  if (brand === 'gemini') {
+    const rings = [
+      [1.02, 0.2, 0.14, meta.primary, 0.58],
+      [1.08, -0.26, 0.11, meta.secondary, 0.62],
+    ] as const
+    for (const [radF, spin, alpha, col, cusp] of rings) {
+      const breath = live ? 1 + 0.035 * Math.sin(T * 1.6 + radF * 5) : 1
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.rotate(live ? T * spin : 0.35)
+      ctx.strokeStyle = col
+      ctx.lineWidth = 0.72
+      ctx.globalAlpha = alpha * shellDim
+      traceAstroid(ctx, 0, 0, r * radF * breath, cusp, 0)
+      ctx.stroke()
+      ctx.restore()
+    }
+    return
+  }
+
+  if (brand === 'grok') {
+    const saturn = [
+      [-0.74, 0.27, 1.07, 0.2, 0.18, meta.primary, false],
+      [-0.78, 0.35, 1.15, 0.12, -0.14, meta.secondary, true],
+      [0.42, 0.34, 0.96, 0.08, 0.26, meta.primary, false],
+    ] as const
+    for (const [tilt, sq, radF, alpha, spin, col, dashed] of saturn) {
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.rotate(tilt + (live ? T * spin * 0.25 : 0))
+      ctx.scale(1, sq)
+      ctx.strokeStyle = col
+      ctx.lineWidth = dashed ? 0.8 : 1.05
+      if (dashed) ctx.setLineDash([5, 5])
+      ctx.globalAlpha = alpha * shellDim
+      ctx.beginPath()
+      ctx.arc(0, 0, r * radF, 0, TAU)
+      ctx.stroke()
+      if (dashed) ctx.setLineDash([])
+      ctx.restore()
+    }
+    return
+  }
+
+  if (brand === 'copilot') {
+    const visors = [
+      [0.08, 0.25, 1.04, 0.14, 0.16, meta.primary],
+      [-0.08, 0.34, 1.1, 0.1, -0.18, meta.secondary],
+    ] as const
+    for (const [tilt, sq, radF, alpha, spin, col] of visors) {
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.rotate(tilt + (live ? Math.sin(T * spin) * 0.08 : 0))
+      ctx.scale(1, sq)
+      ctx.strokeStyle = col
+      ctx.lineWidth = 0.85
+      ctx.globalAlpha = alpha * shellDim
+      ctx.beginPath()
+      ctx.arc(0, 0, r * radF, 0, TAU)
+      ctx.stroke()
+      ctx.restore()
+    }
+    return
+  }
+
+  if (brand === 'cursor') {
+    for (const [radF, spin, col, alpha] of [
+      [1.0, 0.18, meta.primary, 0.14],
+      [1.08, -0.22, meta.secondary, 0.1],
+    ] as const) {
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.rotate(live ? T * spin : 0.3)
+      ctx.strokeStyle = col
+      ctx.lineWidth = 0.72
+      ctx.globalAlpha = alpha * shellDim
+      traceRegularPolygon(ctx, 0, 0, r * radF, 6, Math.PI / 6)
+      ctx.stroke()
+      for (let i = 0; i < 3; i++) {
+        const a = Math.PI / 6 + (i * TAU) / 3
+        ctx.beginPath()
+        ctx.moveTo(0, 0)
+        ctx.lineTo(Math.cos(a) * r * radF, Math.sin(a) * r * radF)
+        ctx.stroke()
+      }
+      ctx.restore()
+    }
+    return
+  }
+
+  const gyros = [
+    [-0.25, 0.36, 0.12, 0.22, 0.98, false],
+    [0.52, 0.42, 0.09, -0.31, 1.04, true],
+    [1.28, 0.32, 0.085, 0.41, 0.94, false],
+    [-0.95, 0.39, 0.075, -0.19, 1.07, true],
+  ] as const
+  for (const [tilt, sq, alpha, spin, radF, dashed] of gyros) {
+    const breath = live ? 1 + 0.04 * Math.sin(T * 1.4 + tilt * 3) : 1
+    ctx.save()
+    ctx.translate(cx, cy)
+    ctx.rotate(tilt + (live ? T * spin : 0))
+    ctx.scale(1, sq)
+    ctx.strokeStyle = dashed ? mixHex(meta.secondary, NEURAL_PALETTE.run, 0.35) : meta.secondary
+    ctx.lineWidth = 0.65
+    if (dashed) ctx.setLineDash([4, 6])
+    ctx.globalAlpha = alpha * shellDim
+    ctx.beginPath()
+    ctx.arc(0, 0, r * radF * breath, 0, TAU)
+    ctx.stroke()
+    if (dashed) ctx.setLineDash([])
+    ctx.restore()
+  }
+}
+
+/** Paint the Lead's brand-specific center silhouette (shared between full Lead core and mini Overview cards). */
+function drawBrandLeadMark(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  k: number,
+  brand: NeuralBrand,
+  statusCol: string,
+  T: number,
+  live: boolean,
+  leadDim: number,
+  outerDecor: boolean,
+): void {
+  const { primary, secondary } = BRAND_META[brand]
+
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.save()
+  ctx.translate(cx, cy)
+
+  if (brand === 'claude') {
+    ctx.save()
+    ctx.rotate(live ? T * 0.24 : 0.2)
+    ctx.lineCap = 'round'
+    for (let i = 0; i < 8; i++) {
+      const a = (i * TAU) / 8 + (i % 2 === 1 ? 0.08 : 0)
+      const maj = i % 2 === 0
+      const r0 = (maj ? 3.2 : 2.6) * k
+      const r1 = (maj ? 12.6 : 7.4) * k
+      ctx.strokeStyle = maj ? secondary : primary
+      ctx.lineWidth = (maj ? 1.55 : 1.05) * k
+      ctx.globalAlpha = (maj ? 0.92 : 0.72) * leadDim
+      ctx.beginPath()
+      ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0)
+      ctx.lineTo(Math.cos(a) * r1, Math.sin(a) * r1)
+      ctx.stroke()
+    }
+    ctx.restore()
+  } else if (brand === 'codex') {
+    ctx.save()
+    ctx.rotate(live ? T * 0.2 : 0.15)
+    ctx.strokeStyle = primary
+    ctx.lineWidth = 1.25 * k
+    ctx.globalAlpha = 0.88 * leadDim
+    traceRegularPolygon(ctx, 0, 0, 11 * k, 6, 0)
+    ctx.stroke()
+    ctx.strokeStyle = secondary
+    ctx.lineWidth = 1.05 * k
+    ctx.globalAlpha = 0.82 * leadDim
+    for (let i = 0; i < 6; i++) {
+      const a0 = (i * TAU) / 6
+      const a1 = a0 + (TAU / 6) * 2
+      ctx.beginPath()
+      ctx.moveTo(Math.cos(a0) * 9.8 * k, Math.sin(a0) * 9.8 * k)
+      ctx.lineTo(Math.cos(a1) * 4.4 * k, Math.sin(a1) * 4.4 * k)
+      ctx.stroke()
+    }
+    ctx.restore()
+  } else if (brand === 'gemini') {
+    ctx.save()
+    ctx.rotate(live ? Math.sin(T * 0.7) * 0.12 : 0)
+    ctx.strokeStyle = primary
+    ctx.fillStyle = rgba(primary, 0.18 * leadDim)
+    ctx.lineWidth = 1.35 * k
+    ctx.globalAlpha = 0.92 * leadDim
+    traceAstroid(ctx, 0, 0, 14 * k, 0.24, 0)
+    ctx.fill()
+    ctx.stroke()
+    ctx.strokeStyle = secondary
+    ctx.lineWidth = 0.95 * k
+    ctx.globalAlpha = 0.78 * leadDim
+    traceAstroid(ctx, 0, 0, 8.2 * k, 0.28, Math.PI / 4)
+    ctx.stroke()
+    ctx.restore()
+  } else if (brand === 'grok') {
+    ctx.save()
+    const gRot = live ? T * 0.22 : 0
+    ctx.rotate(gRot)
+    ctx.strokeStyle = primary
+    ctx.lineWidth = 1.35 * k
+    ctx.globalAlpha = 0.88 * leadDim
+    ctx.beginPath()
+    ctx.arc(0, 0, 9.6 * k, -0.35, Math.PI * 0.85)
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(0, 0, 9.6 * k, Math.PI * 1.12, Math.PI * 1.56)
+    ctx.stroke()
+    ctx.strokeStyle = secondary
+    ctx.lineWidth = 1.65 * k
+    ctx.lineCap = 'round'
+    ctx.globalAlpha = 0.94 * leadDim
+    ctx.beginPath()
+    ctx.moveTo(-12.5 * k, 10.5 * k)
+    ctx.lineTo(13.5 * k, -11.5 * k)
+    ctx.stroke()
+    ctx.restore()
+  } else if (brand === 'copilot') {
+    ctx.strokeStyle = primary
+    ctx.fillStyle = rgba(primary, 0.14 * leadDim)
+    ctx.lineWidth = 1.25 * k
+    ctx.globalAlpha = 0.9 * leadDim
+    roundRectPath(ctx, -11.5 * k, -6.2 * k, 23 * k, 12.4 * k, 6 * k)
+    ctx.fill()
+    ctx.stroke()
+    ctx.fillStyle = secondary
+    ctx.globalAlpha = 0.96 * leadDim
+    for (const sx of [-4.2 * k, 4.2 * k]) {
+      ctx.beginPath()
+      ctx.arc(sx, 0, 2.0 * k, 0, TAU)
+      ctx.fill()
+    }
+  } else if (brand === 'cursor') {
+    ctx.save()
+    ctx.rotate(live ? T * 0.18 : 0.22)
+    ctx.strokeStyle = primary
+    ctx.lineWidth = 1.15 * k
+    ctx.globalAlpha = 0.84 * leadDim
+    traceRegularPolygon(ctx, 0, 0, 11.4 * k, 6, Math.PI / 6)
+    ctx.stroke()
+    ctx.strokeStyle = secondary
+    ctx.lineWidth = 0.9 * k
+    ctx.globalAlpha = 0.65 * leadDim
+    for (let i = 0; i < 3; i++) {
+      const a = Math.PI / 6 + (i * TAU) / 3
+      ctx.beginPath()
+      ctx.moveTo(0, 0)
+      ctx.lineTo(Math.cos(a) * 11.2 * k, Math.sin(a) * 11.2 * k)
+      ctx.stroke()
+    }
+    ctx.restore()
+    ctx.strokeStyle = NEURAL_PALETTE.ivory
+    ctx.lineWidth = 1.2 * k
+    ctx.globalAlpha = 0.92 * leadDim
+    ctx.beginPath()
+    ctx.moveTo(-4.2 * k, -5.2 * k)
+    ctx.lineTo(5.6 * k, 0.4 * k)
+    ctx.lineTo(-0.4 * k, 1.4 * k)
+    ctx.lineTo(-2.6 * k, 6.2 * k)
+    ctx.closePath()
+    ctx.stroke()
+  }
+
+  ctx.strokeStyle = statusCol
+  ctx.lineWidth = 1.05
+  ctx.globalAlpha = 0.72 * leadDim
+  if (brand === 'codex') traceRegularPolygon(ctx, 0, 0, 14 * k, 6, live ? -T * 0.15 : 0)
+  else if (brand === 'gemini') traceAstroid(ctx, 0, 0, 16.2 * k, 0.45, live ? T * 0.16 : 0)
+  else {
+    ctx.beginPath()
+    ctx.arc(0, 0, (brand === 'generic' ? 10.5 : 13.5) * k, 0, TAU)
+  }
+  ctx.stroke()
+
+  if (outerDecor) {
+    ctx.save()
+    ctx.rotate(live ? -T * 0.32 : 0.4)
+    ctx.strokeStyle = primary
+    ctx.lineWidth = 0.75
+    ctx.globalAlpha = 0.44 * leadDim
+    ctx.setLineDash([3, 5])
+    ctx.beginPath()
+    ctx.arc(0, 0, 18.2 * k, 0, TAU)
+    ctx.stroke()
+    ctx.setLineDash([])
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2
+      ctx.beginPath()
+      ctx.moveTo(Math.cos(a) * 20 * k, Math.sin(a) * 20 * k)
+      ctx.lineTo(Math.cos(a) * 24.5 * k, Math.sin(a) * 24.5 * k)
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
+
+  ctx.restore()
+}
+
 function renderShell(
   ctx: CanvasRenderingContext2D,
   state: NeuralRenderState,
@@ -1389,29 +1864,7 @@ function renderShell(
   const shellDim = (fam && (!focusNode || focusNode.kind !== 'dust') && focusId !== lead.id ? 0.25 : 1) * sysDim
 
   ctx.globalCompositeOperation = 'lighter'
-  // 4 counter-rotating gyroscopic energy arcs around the 3D shell
-  const gyros = [
-    [-0.25, 0.36, 0.12, 0.22, 0.98, false],
-    [0.52, 0.42, 0.09, -0.31, 1.04, true],
-    [1.28, 0.32, 0.085, 0.41, 0.94, false],
-    [-0.95, 0.39, 0.075, -0.19, 1.07, true],
-  ] as const
-  for (const [tilt, sq, alpha, spin, radF, dashed] of gyros) {
-    const breath = live ? 1 + 0.04 * Math.sin(T * 1.4 + tilt * 3) : 1
-    ctx.save()
-    ctx.translate(cx, cy)
-    ctx.rotate(tilt + (live ? T * spin : 0))
-    ctx.scale(1, sq)
-    ctx.strokeStyle = dashed ? mixHex(NEURAL_PALETTE.ivory, NEURAL_PALETTE.run, 0.35) : NEURAL_PALETTE.ivory
-    ctx.lineWidth = 0.65
-    if (dashed) ctx.setLineDash([4, 6])
-    ctx.globalAlpha = alpha * shellDim
-    ctx.beginPath()
-    ctx.arc(0, 0, shell.r * radF * breath, 0, TAU)
-    ctx.stroke()
-    if (dashed) ctx.setLineDash([])
-    ctx.restore()
-  }
+  drawShellGyroRings(ctx, cx, cy, shell, T, live, shellDim)
 
   ctx.lineCap = 'round'
   for (const e of shell.edges) {
@@ -1433,7 +1886,7 @@ function renderShell(
   for (const v of shell.spokes) {
     if (v.merging || v.z >= 0) continue
     const hitFoc = focusId && v.id === focusId
-    ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : mixHex(NEURAL_PALETTE.lead, v.color, 0.45)
+    ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : mixHex(BRAND_META[lead.brand].primary, v.color, 0.45)
     ctx.lineWidth = hitFoc ? 1.0 : 0.55
     ctx.globalAlpha = (hitFoc ? 0.7 : 0.09) * (hitFoc ? sysDim : shellDim)
     ctx.beginPath()
@@ -1464,63 +1917,39 @@ function renderShell(
     }
   }
 
-  // Radiant weightless Lead core (ZERO opaque spheres)
+  // Radiant weightless brand-typed Lead core (ZERO opaque spheres)
   let mergePulse = state.corePulse
   for (const m of state.merges) {
     if (m.p >= 0.76 && m.p <= 1) {
       mergePulse = Math.max(mergePulse, Math.sin(clamp((m.p - 0.76) / 0.24, 0, 1) * Math.PI) * 0.9)
     }
   }
+  const bMeta = BRAND_META[lead.brand]
+  const brandPrimary = bMeta.primary
   const leadDim = (!fam ? 1 : fam.has(lead.id) ? 1 : 0.24) * sysDim
   const br = live ? Math.sin(T * 1.4) : 0.35
   const lc = (lead.status === 'idle' ? 0.62 : 0.96) + mergePulse * 0.28
   const glowScale = 1 + 0.06 * br + mergePulse * 0.22
-  blit(ctx, glowS(NEURAL_PALETTE.lead, dpr), cx, cy, (model.solo ? 156 : 114) * k * glowScale, Math.min(1, 0.44 * lc * leadDim))
+  blit(ctx, glowS(brandPrimary, dpr), cx, cy, (model.solo ? 156 : 114) * k * glowScale, Math.min(1, 0.44 * lc * leadDim))
 
   ctx.save()
   ctx.translate(cx, cy)
   ctx.rotate(live ? T * 0.14 : 0.35)
   const raySize = (model.solo ? 132 : 94) * k * (1 + 0.05 * br + mergePulse * 0.18)
   ctx.globalAlpha = Math.min(1, 0.7 * lc * leadDim)
-  ctx.drawImage(rayS(dpr).c, -raySize / 2, -raySize / 2, raySize, raySize)
+  ctx.drawImage(rayS(brandPrimary, dpr).c, -raySize / 2, -raySize / 2, raySize, raySize)
   ctx.restore()
 
-  const lcAccent = lead.status === 'thinking' ? NEURAL_PALETTE.think : lead.status === 'running' ? NEURAL_PALETTE.run : NEURAL_PALETTE.lead
-  blit(ctx, pinS(NEURAL_PALETTE.lead, dpr), cx, cy, 18 * k, 0.95 * leadDim)
+  const lcAccent = isMovingStatus(lead.status) || lead.status === 'failed' ? statusColor(lead.status) : brandPrimary
+  blit(ctx, pinS(brandPrimary, dpr), cx, cy, 18 * k, 0.95 * leadDim)
   ctx.globalCompositeOperation = 'source-over'
   ctx.globalAlpha = leadDim
   ctx.fillStyle = '#fff9eb'
   ctx.beginPath()
-  ctx.arc(cx, cy, (model.solo ? 4.2 : 3.4) * k, 0, TAU)
+  ctx.arc(cx, cy, (model.solo ? 3.8 : 3.0) * k, 0, TAU)
   ctx.fill()
 
-  ctx.globalCompositeOperation = 'lighter'
-  ctx.strokeStyle = lcAccent
-  ctx.lineWidth = 1.0
-  ctx.globalAlpha = 0.72 * leadDim
-  ctx.beginPath()
-  ctx.arc(cx, cy, 10.5 * k, 0, TAU)
-  ctx.stroke()
-
-  ctx.save()
-  ctx.translate(cx, cy)
-  ctx.rotate(live ? -T * 0.32 : 0.4)
-  ctx.strokeStyle = NEURAL_PALETTE.lead
-  ctx.lineWidth = 0.75
-  ctx.globalAlpha = 0.42 * leadDim
-  ctx.setLineDash([3, 5])
-  ctx.beginPath()
-  ctx.arc(0, 0, 17 * k, 0, TAU)
-  ctx.stroke()
-  ctx.setLineDash([])
-  for (let i = 0; i < 4; i++) {
-    const a = (i * Math.PI) / 2
-    ctx.beginPath()
-    ctx.moveTo(Math.cos(a) * 19 * k, Math.sin(a) * 19 * k)
-    ctx.lineTo(Math.cos(a) * 23.5 * k, Math.sin(a) * 23.5 * k)
-    ctx.stroke()
-  }
-  ctx.restore()
+  drawBrandLeadMark(ctx, cx, cy, k, lead.brand, lcAccent, T, live, leadDim, true)
 
   for (const e of shell.edges) {
     if (e.mergeRef && e.mergeRef.p < 1) continue
@@ -1540,7 +1969,7 @@ function renderShell(
   for (const v of shell.spokes) {
     if (v.merging || v.z < 0) continue
     const hitFoc = focusId && v.id === focusId
-    ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : mixHex(NEURAL_PALETTE.lead, v.color, 0.4)
+    ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : mixHex(brandPrimary, v.color, 0.4)
     ctx.lineWidth = hitFoc ? 1.1 : 0.6
     ctx.globalAlpha = (hitFoc ? 0.85 : 0.15) * (hitFoc ? sysDim : shellDim)
     ctx.beginPath()
@@ -1684,18 +2113,28 @@ interface PulseSample {
 function pulsesFor(l: NeuralLink, T: number): PulseSample[] {
   const out: PulseSample[] = []
   const ph = (((T + l.phase) / l.period) % 1 + 1) % 1
+  const brandCol = BRAND_META[l.n.brand].primary
+  const returnCol = l.n.brand !== 'generic' ? mixHex(l.color, brandCol, 0.45) : l.color
   if (l.kind === 'converse') {
-    if (ph < 0.34) out.push({ p: easeIO(ph / 0.34), dir: 1, color: NEURAL_PALETTE.call })
-    else if (ph > 0.48 && ph < 0.84) out.push({ p: 1 - easeIO((ph - 0.48) / 0.36), dir: -1, color: l.color })
-    if (ph >= 0.34 && ph < 0.5) out.push({ ripple: 'n', q: (ph - 0.34) / 0.16, color: NEURAL_PALETTE.call })
-    if (ph >= 0.84 && ph < 1) out.push({ ripple: 'p', q: (ph - 0.84) / 0.16, color: l.color })
+    // Dispatch feed from parent -> worker
+    if (ph < 0.46) out.push({ p: easeIO(ph / 0.46), dir: 1, color: NEURAL_PALETTE.call, small: true })
+    // Two staggered continuous energy-siphon streams flowing from working sub-agent back into parent/shell
+    const s1 = (ph + 0.1) % 1
+    const s2 = (ph + 0.6) % 1
+    out.push({ p: 1 - s1, dir: -1, color: l.color })
+    out.push({ p: 1 - s2, dir: -1, color: returnCol, small: true })
+    if (ph >= 0.44 && ph < 0.6) out.push({ ripple: 'n', q: (ph - 0.44) / 0.16, color: NEURAL_PALETTE.call, faint: true })
+    if (s1 < 0.2) out.push({ ripple: 'p', q: s1 / 0.2, color: l.color, faint: true })
+    if (s2 < 0.2) out.push({ ripple: 'p', q: s2 / 0.2, color: returnCol, faint: true })
   } else if (l.kind === 'think') {
-    if (ph < 0.42) out.push({ p: easeIO(ph / 0.42), dir: 1, color: NEURAL_PALETTE.call, soft: true })
-    if (ph >= 0.42 && ph < 0.6) out.push({ ripple: 'n', q: (ph - 0.42) / 0.18, color: l.color })
+    if (ph < 0.48) out.push({ p: easeIO(ph / 0.48), dir: 1, color: NEURAL_PALETTE.call, soft: true })
+    const back = (ph + 0.5) % 1
+    out.push({ p: 1 - back, dir: -1, color: NEURAL_PALETTE.think, soft: true, small: true })
+    if (ph >= 0.48 && ph < 0.68) out.push({ ripple: 'n', q: (ph - 0.48) / 0.2, color: NEURAL_PALETTE.think, faint: true })
   } else if (l.kind === 'return') {
-    for (let i = 0; i < 3; i++) out.push({ p: 1 - ((ph + i / 3) % 1), dir: -1, color: l.color, small: true })
-    const q = (ph * 3) % 1
-    if (q < 0.28) out.push({ ripple: 'p', q: q / 0.28, color: l.color, faint: true })
+    for (let i = 0; i < 4; i++) out.push({ p: 1 - ((ph + i / 4) % 1), dir: -1, color: l.color, small: true })
+    const q = (ph * 4) % 1
+    if (q < 0.28) out.push({ ripple: 'p', q: q / 0.28, color: l.color })
   }
   return out
 }
@@ -1966,6 +2405,273 @@ export function computeVisibleLabels(state: NeuralRenderState, focusId: string |
   return placed
 }
 
+function drawBrandNodeGlyph(
+  ctx: CanvasRenderingContext2D,
+  n: NeuralNode,
+  statusCol: string,
+  isSel: boolean,
+  T: number,
+  live: boolean,
+  br: number,
+  dm: number,
+  k: number,
+): void {
+  const { brand, x, y, r, kind } = n
+  const { primary, secondary } = BRAND_META[brand]
+  const frameCol = isSel ? NEURAL_PALETTE.ivory : brand !== 'generic' ? primary : statusCol
+  const rr = r + (n.status === 'running' ? 0.55 * br * k : 0)
+
+  ctx.globalCompositeOperation = 'lighter'
+  if (kind === 'sub') {
+    const sr = rr + 2.2 * k
+    ctx.strokeStyle = isSel ? NEURAL_PALETTE.ivory : statusCol
+    ctx.lineWidth = isSel ? 1.3 : 1.0
+    ctx.globalAlpha = 0.78 * dm
+    ctx.beginPath()
+    ctx.moveTo(x, y - sr)
+    ctx.lineTo(x + sr, y)
+    ctx.lineTo(x, y + sr)
+    ctx.lineTo(x - sr, y)
+    ctx.closePath()
+    ctx.stroke()
+  }
+
+  ctx.save()
+  ctx.translate(x, y)
+  if (brand === 'claude') {
+    ctx.save()
+    ctx.rotate(live ? T * 0.45 : 0.2)
+    ctx.lineCap = 'round'
+    for (let i = 0; i < 6; i++) {
+      const a = (i * TAU) / 6
+      const maj = i % 2 === 0
+      ctx.strokeStyle = maj ? secondary : primary
+      ctx.lineWidth = (maj ? 1.25 : 0.85) * k
+      ctx.globalAlpha = (maj ? 0.92 : 0.7) * dm
+      ctx.beginPath()
+      ctx.moveTo(Math.cos(a) * 1.6 * k, Math.sin(a) * 1.6 * k)
+      ctx.lineTo(Math.cos(a) * (maj ? rr * 0.96 : rr * 0.62), Math.sin(a) * (maj ? rr * 0.96 : rr * 0.62))
+      ctx.stroke()
+    }
+    ctx.restore()
+    ctx.strokeStyle = isSel ? NEURAL_PALETTE.ivory : statusCol
+    ctx.lineWidth = isSel ? 1.2 : 0.9
+    ctx.globalAlpha = (isSel ? 0.9 : 0.56) * dm
+    ctx.beginPath()
+    ctx.arc(0, 0, rr, 0, TAU)
+    ctx.stroke()
+  } else if (brand === 'codex') {
+    ctx.save()
+    ctx.rotate(live ? T * 0.32 : 0.15)
+    ctx.strokeStyle = frameCol
+    ctx.lineWidth = isSel ? 1.3 : 1.05
+    ctx.globalAlpha = 0.88 * dm
+    traceRegularPolygon(ctx, 0, 0, rr, 6, 0)
+    ctx.stroke()
+    ctx.strokeStyle = secondary
+    ctx.lineWidth = 0.8 * k
+    ctx.globalAlpha = 0.7 * dm
+    for (let i = 0; i < 3; i++) {
+      const a = (i * TAU) / 3
+      ctx.beginPath()
+      ctx.moveTo(Math.cos(a) * rr * 0.82, Math.sin(a) * rr * 0.82)
+      ctx.lineTo(Math.cos(a + 1.9) * rr * 0.4, Math.sin(a + 1.9) * rr * 0.4)
+      ctx.stroke()
+    }
+    ctx.restore()
+  } else if (brand === 'gemini') {
+    ctx.save()
+    ctx.rotate(live ? Math.sin(T * 1.2) * 0.15 : 0)
+    ctx.strokeStyle = frameCol
+    ctx.fillStyle = rgba(primary, 0.2 * dm)
+    ctx.lineWidth = isSel ? 1.3 : 1.1
+    ctx.globalAlpha = 0.92 * dm
+    traceAstroid(ctx, 0, 0, rr * 1.18, 0.24, 0)
+    ctx.fill()
+    ctx.stroke()
+    ctx.strokeStyle = secondary
+    ctx.lineWidth = 0.8
+    ctx.globalAlpha = 0.68 * dm
+    traceAstroid(ctx, 0, 0, rr * 0.72, 0.3, Math.PI / 4)
+    ctx.stroke()
+    ctx.restore()
+  } else if (brand === 'grok') {
+    ctx.strokeStyle = frameCol
+    ctx.lineWidth = isSel ? 1.25 : 1.0
+    ctx.globalAlpha = 0.86 * dm
+    ctx.beginPath()
+    ctx.arc(0, 0, rr * 0.82, -0.35, Math.PI * 0.86)
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(0, 0, rr * 0.82, Math.PI * 1.12, Math.PI * 1.56)
+    ctx.stroke()
+    ctx.strokeStyle = secondary
+    ctx.lineWidth = 1.35 * k
+    ctx.lineCap = 'round'
+    ctx.globalAlpha = 0.95 * dm
+    ctx.beginPath()
+    ctx.moveTo(-rr * 1.05, rr * 0.88)
+    ctx.lineTo(rr * 1.12, -rr * 0.94)
+    ctx.stroke()
+  } else if (brand === 'copilot') {
+    ctx.strokeStyle = frameCol
+    ctx.fillStyle = rgba(primary, 0.16 * dm)
+    ctx.lineWidth = isSel ? 1.25 : 1.0
+    ctx.globalAlpha = 0.9 * dm
+    roundRectPath(ctx, -rr * 1.02, -rr * 0.56, rr * 2.04, rr * 1.12, rr * 0.55)
+    ctx.fill()
+    ctx.stroke()
+    ctx.fillStyle = secondary
+    ctx.globalAlpha = 0.95 * dm
+    for (const sx of [-rr * 0.36, rr * 0.36]) {
+      ctx.beginPath()
+      ctx.arc(sx, 0, 1.45 * k, 0, TAU)
+      ctx.fill()
+    }
+  } else if (brand === 'cursor') {
+    ctx.save()
+    ctx.rotate(live ? T * 0.25 : 0.2)
+    ctx.strokeStyle = frameCol
+    ctx.lineWidth = 0.95
+    ctx.globalAlpha = 0.78 * dm
+    traceRegularPolygon(ctx, 0, 0, rr * 0.95, 6, Math.PI / 6)
+    ctx.stroke()
+    ctx.restore()
+    ctx.strokeStyle = NEURAL_PALETTE.ivory
+    ctx.lineWidth = 1.1 * k
+    ctx.globalAlpha = 0.92 * dm
+    ctx.beginPath()
+    ctx.moveTo(-3.2 * k, -4.2 * k)
+    ctx.lineTo(4.4 * k, 0.3 * k)
+    ctx.lineTo(-0.3 * k, 1.1 * k)
+    ctx.lineTo(-2.0 * k, 4.9 * k)
+    ctx.closePath()
+    ctx.stroke()
+  } else {
+    ctx.strokeStyle = isSel ? NEURAL_PALETTE.ivory : statusCol
+    ctx.lineWidth = isAskStatus(n.status) || isSel ? 1.25 : 0.95
+    ctx.globalAlpha = (isAskStatus(n.status) || isSel ? 0.88 : 0.65) * dm
+    ctx.beginPath()
+    ctx.arc(0, 0, rr, 0, TAU)
+    ctx.stroke()
+  }
+
+  if (isSel && brand !== 'claude' && brand !== 'generic') {
+    ctx.strokeStyle = NEURAL_PALETTE.ivory
+    ctx.lineWidth = 1.15
+    ctx.globalAlpha = 0.86 * dm
+    ctx.beginPath()
+    ctx.arc(0, 0, rr + 2.4 * k, 0, TAU)
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+function drawWorkingAura(
+  ctx: CanvasRenderingContext2D,
+  n: NeuralNode,
+  parent: NeuralNode,
+  statusCol: string,
+  T: number,
+  live: boolean,
+  rich: boolean,
+  dm: number,
+  dpr: number,
+  k: number,
+): void {
+  const brandCol = n.brand !== 'generic' ? BRAND_META[n.brand].primary : statusCol
+  const ph = hash01(`${n.id}au`) * TAU
+  const parentAng = Math.atan2(parent.y - n.y, parent.x - n.x)
+
+  ctx.globalCompositeOperation = 'lighter'
+  if (n.status === 'running' || n.status === 'background') {
+    const spd1 = n.act === 'command' ? 2.6 : n.act === 'search' ? 2.1 : n.act === 'edit' ? 1.85 : n.act === 'compacting' ? -1.25 : 1.65
+    const spd2 = n.act === 'command' ? -1.9 : n.act === 'search' ? -1.45 : -1.2
+    const rot1 = live ? T * spd1 + ph : ph
+    const rot2 = live ? T * spd2 - ph * 0.5 : -ph * 0.5
+    const rInner = n.r + (n.act === 'compacting' && live ? (1 - ((T * 0.9) % 1)) * 4.5 : 3.0) * k
+    const rOuter = n.r + 5.6 * k
+
+    ctx.lineCap = 'round'
+    ctx.strokeStyle = statusCol
+    ctx.lineWidth = 1.15 * k
+    ctx.globalAlpha = 0.72 * dm
+    for (let i = 0; i < 3; i++) {
+      const a0 = rot1 + (i * TAU) / 3
+      ctx.beginPath()
+      ctx.arc(n.x, n.y, rInner, a0, a0 + 1.15)
+      ctx.stroke()
+    }
+
+    ctx.strokeStyle = brandCol
+    ctx.lineWidth = 0.85 * k
+    ctx.globalAlpha = 0.52 * dm
+    for (let i = 0; i < 2; i++) {
+      const a0 = rot2 + i * Math.PI
+      ctx.beginPath()
+      ctx.arc(n.x, n.y, rOuter, a0, a0 + 0.95)
+      ctx.stroke()
+    }
+
+    // Parent-facing energy-siphon emitter funneling processed energy toward parent conduit
+    ctx.strokeStyle = mixHex(statusCol, '#ffffff', 0.35)
+    ctx.lineWidth = 1.25 * k
+    ctx.globalAlpha = 0.78 * dm
+    ctx.beginPath()
+    ctx.arc(n.x, n.y, rOuter + 1.4 * k, parentAng - 0.44, parentAng + 0.44)
+    ctx.stroke()
+
+    if (live) {
+      const sparkCount = rich ? 3 : 2
+      for (let i = 0; i < sparkCount; i++) {
+        const ang = T * (i % 2 === 0 ? 2.4 : -2.1) + ph + (i * TAU) / sparkCount
+        const sr = n.r + (4.2 + (i % 2) * 2.2) * k
+        const sx = n.x + Math.cos(ang) * sr
+        const sy = n.y + Math.sin(ang) * sr
+        blit(ctx, pinS(i % 2 === 0 ? statusCol : brandCol, dpr), sx, sy, 9.5 * k, 0.92 * dm)
+      }
+      const sip = ((T * 1.45 + ph) % 1 + 1) % 1
+      const sipR = n.r + 2.5 * k + sip * 7.5 * k
+      blit(ctx, pinS(statusCol, dpr), n.x + Math.cos(parentAng) * sipR, n.y + Math.sin(parentAng) * sipR, 10 * k, (1 - sip * 0.5) * 0.92 * dm)
+    }
+    return
+  }
+
+  if (n.status === 'thinking') {
+    const rot = live ? T * 0.95 + ph : ph
+    ctx.lineCap = 'round'
+    ctx.strokeStyle = NEURAL_PALETTE.think
+    ctx.lineWidth = 1.0 * k
+    ctx.globalAlpha = 0.58 * dm
+    for (let i = 0; i < 2; i++) {
+      const a0 = rot + i * Math.PI
+      ctx.beginPath()
+      ctx.arc(n.x, n.y, n.r + 3.6 * k, a0, a0 + 1.35)
+      ctx.stroke()
+    }
+    if (live) {
+      for (let i = 0; i < 2; i++) {
+        const ang = T * (i === 0 ? 1.35 : -1.1) + ph + i * Math.PI
+        const sr = n.r + 4.8 * k
+        blit(ctx, pinS(i === 0 ? NEURAL_PALETTE.think : brandCol, dpr), n.x + Math.cos(ang) * sr, n.y + Math.sin(ang) * sr, 8.5 * k, 0.85 * dm)
+      }
+    }
+    return
+  }
+
+  if (n.status === 'sent' && live) {
+    ctx.strokeStyle = NEURAL_PALETTE.sent
+    ctx.lineWidth = 1.0 * k
+    for (let i = 0; i < 2; i++) {
+      const q = ((T * 1.15) + i * 0.5 + ph * 0.1) % 1
+      ctx.globalAlpha = 0.62 * q * dm
+      ctx.beginPath()
+      ctx.arc(n.x, n.y, n.r + (1 - q) * 9 * k, 0, TAU)
+      ctx.stroke()
+    }
+  }
+}
+
 /* ------------------------------------------------------------ Focus frame render & hit-test */
 
 export function renderNeuralFrame(
@@ -2040,14 +2746,28 @@ export function renderNeuralFrame(
     ctx.setLineDash([])
 
     if (rich && l.kind !== 'fray') {
-      const m2x = (l.x0 + l.x1) / 2 + l.nx * (bend * 0.55)
-      const m2y = (l.y0 + l.y1) / 2 + l.ny * (bend * 0.55)
-      ctx.globalAlpha = Math.min(1, 0.12 * dl * quiet)
-      ctx.lineWidth = 0.5
+      const harm = live && (l.kind === 'converse' || l.kind === 'think' || l.kind === 'return')
+        ? Math.sin(T * 4.2 + l.seed * 12) * 4.2 * k
+        : 0
+      const m2x = (l.x0 + l.x1) / 2 + l.nx * (bend * 0.55 + harm)
+      const m2y = (l.y0 + l.y1) / 2 + l.ny * (bend * 0.55 + harm)
+      ctx.strokeStyle = l.n.brand !== 'generic' && l.kind === 'converse'
+        ? mixHex(l.color, BRAND_META[l.n.brand].primary, 0.45)
+        : l.color
+      ctx.globalAlpha = Math.min(1, (harm ? 0.24 : 0.12) * dl * quiet)
+      ctx.lineWidth = harm ? 0.72 : 0.5
       ctx.beginPath()
       ctx.moveTo(l.x0, l.y0)
       ctx.quadraticCurveTo(m2x, m2y, l.x1, l.y1)
       ctx.stroke()
+
+      if (harm && l.kind === 'converse') {
+        for (let sp = 0; sp < 2; sp++) {
+          const tSp = 1 - (((T * 0.85 + l.seed + sp * 0.5) % 1 + 1) % 1)
+          const [sx, sy] = quadPt(l, m2x, m2y, tSp)
+          blit(ctx, pinS(l.color, dpr), sx, sy, 8.5 * k, 0.72 * Math.min(1.2, dl))
+        }
+      }
     }
 
     if (live || l.kind === 'converse' || l.kind === 'return') {
@@ -2093,10 +2813,11 @@ export function renderNeuralFrame(
     }
   }
 
-  // Outer live vertices: flat pinpoint + hollow 1px hairline rings (ZERO opaque balls!)
+  // Outer live vertices: brand-distinct glyphs + active energy-siphon turbines (ZERO opaque balls!)
   for (const n of model.live) {
     if (n.kind === 'lead') continue
     const c = statusColor(n.status)
+    const brandCol = n.brand !== 'generic' ? BRAND_META[n.brand].primary : c
     const isSel = selectedId === n.id || hoverId === n.id
     const dm = isAskStatus(n.status) ? Math.max(0.65, dimN(n.id)) : dimN(n.id)
     const ph = hash01(n.id) * TAU
@@ -2115,31 +2836,19 @@ export function renderNeuralFrame(
         ctx.stroke()
       }
     } else {
-      blit(ctx, glowS(c, dpr), n.x, n.y, (isSel ? 54 : 38) * k * (1 + 0.05 * br), (n.status === 'failed' ? 0.18 : 0.28) * dm)
+      blit(ctx, glowS(brandCol, dpr), n.x, n.y, (isSel ? 54 : 38) * k * (1 + 0.05 * br), (n.status === 'failed' ? 0.18 : 0.28) * dm)
     }
 
-    blit(ctx, pinS(c, dpr), n.x, n.y, (n.kind === 'sub' ? 20 : 17) * k * (isSel ? 1.2 : 1), 0.95 * dm)
+    blit(ctx, pinS(brandCol, dpr), n.x, n.y, (n.kind === 'sub' ? 20 : 17) * k * (isSel ? 1.2 : 1), 0.95 * dm)
     ctx.globalCompositeOperation = 'source-over'
     ctx.globalAlpha = dm
-    ctx.fillStyle = n.status === 'failed' ? c : mixHex(c, '#ffffff', 0.65)
+    ctx.fillStyle = n.status === 'failed' ? c : mixHex(brandCol, '#ffffff', 0.65)
     ctx.beginPath()
-    ctx.arc(n.x, n.y, (n.kind === 'sub' ? 3.8 : 3.1) * k, 0, TAU)
+    ctx.arc(n.x, n.y, (n.kind === 'sub' ? 3.2 : 2.6) * k, 0, TAU)
     ctx.fill()
 
-    ctx.globalCompositeOperation = 'lighter'
-    if (n.kind === 'sub') {
-      const rr = n.r + 0.4 * br * k
-      ctx.strokeStyle = isSel ? NEURAL_PALETTE.ivory : c
-      ctx.lineWidth = isSel ? 1.3 : 1.0
-      ctx.globalAlpha = 0.75 * dm
-      ctx.beginPath()
-      ctx.moveTo(n.x, n.y - rr)
-      ctx.lineTo(n.x + rr, n.y)
-      ctx.lineTo(n.x, n.y + rr)
-      ctx.lineTo(n.x - rr, n.y)
-      ctx.closePath()
-      ctx.stroke()
-    } else if (n.status === 'failed') {
+    if (n.status === 'failed') {
+      ctx.globalCompositeOperation = 'lighter'
       ctx.strokeStyle = NEURAL_PALETTE.fail
       ctx.lineWidth = 1.05
       ctx.globalAlpha = 0.7 * dm
@@ -2156,24 +2865,9 @@ export function renderNeuralFrame(
       ctx.lineTo(n.x - 4 * k, n.y + 4 * k)
       ctx.stroke()
     } else {
-      const rr = n.r + (n.status === 'running' ? 0.6 * br * k : 0)
-      ctx.strokeStyle = isSel ? NEURAL_PALETTE.ivory : c
-      ctx.lineWidth = isAskStatus(n.status) || isSel ? 1.25 : 0.95
-      ctx.globalAlpha = (isAskStatus(n.status) || isSel ? 0.88 : 0.65) * dm
-      ctx.beginPath()
-      ctx.arc(n.x, n.y, rr, 0, TAU)
-      ctx.stroke()
-      if (n.status === 'running' || n.status === 'background') {
-        ctx.globalAlpha = 0.45 * dm
-        ctx.lineWidth = 0.8
-        for (let i = 0; i < 4; i++) {
-          const a = (i * Math.PI) / 2
-          ctx.beginPath()
-          ctx.moveTo(n.x + Math.cos(a) * (rr + 1.5), n.y + Math.sin(a) * (rr + 1.5))
-          ctx.lineTo(n.x + Math.cos(a) * (rr + 4.5), n.y + Math.sin(a) * (rr + 4.5))
-          ctx.stroke()
-        }
-      }
+      drawBrandNodeGlyph(ctx, n, c, isSel, T, live, br, dm, k)
+      const parent = (n.parentId ? model.byId.get(n.parentId) : null) ?? model.lead
+      drawWorkingAura(ctx, n, parent, c, T, live, rich, dm, dpr, k)
     }
   }
 
@@ -2204,7 +2898,9 @@ export function renderNeuralFrame(
       if (dist > n.r + 3) {
         const sx = n.x + (dx / dist) * (n.r + 2)
         const sy = n.y + (dy / dist) * (n.r + 2)
-        ctx.strokeStyle = n.kind === 'dust' ? NEURAL_PALETTE.lead : statusColor(n.status)
+        ctx.strokeStyle = n.kind === 'dust'
+          ? (n.brand !== 'generic' ? BRAND_META[n.brand].primary : NEURAL_PALETTE.settle)
+          : statusColor(n.status)
         ctx.lineWidth = 0.75
         ctx.globalAlpha = 0.55
         ctx.beginPath()
@@ -2388,9 +3084,11 @@ export function renderOverviewFrame(
     }
 
     const scaleK = clamp(card.shellR / 78, 0.45, 0.8)
-    blit(ctx, glowS(hasWait ? NEURAL_PALETTE.ask : NEURAL_PALETTE.lead, dpr), card.cx, card.cy, 76 * scaleK, 0.5)
-    blit(ctx, rayS(dpr), card.cx, card.cy, 58 * scaleK, 0.62)
-    blit(ctx, pinS(NEURAL_PALETTE.lead, dpr), card.cx, card.cy, 12 * scaleK, 0.95)
+    const leadPrimary = BRAND_META[card.model.leadBrand].primary
+    blit(ctx, glowS(hasWait ? NEURAL_PALETTE.ask : leadPrimary, dpr), card.cx, card.cy, 76 * scaleK, 0.5)
+    blit(ctx, rayS(leadPrimary, dpr), card.cx, card.cy, 58 * scaleK, 0.62)
+    blit(ctx, pinS(leadPrimary, dpr), card.cx, card.cy, 12 * scaleK, 0.95)
+    drawBrandLeadMark(ctx, card.cx, card.cy, scaleK * 0.92, card.model.leadBrand, hasWait ? NEURAL_PALETTE.ask : leadPrimary, T, live, 0.9, false)
 
     for (const v of shell.verts) {
       const dAlpha = 0.28 + ((v.z + 1) * 0.5) * 0.55
@@ -2405,6 +3103,7 @@ export function renderOverviewFrame(
       const ox = card.cx + card.rx * Math.cos(ang)
       const oy = card.cy + card.ry * Math.sin(ang)
       const col = statusColor(n.status)
+      const pinCol = n.brand !== 'generic' ? BRAND_META[n.brand].primary : col
       ctx.strokeStyle = col
       ctx.lineWidth = 0.7
       ctx.globalAlpha = 0.24
@@ -2413,7 +3112,7 @@ export function renderOverviewFrame(
       ctx.lineTo(ox, oy)
       ctx.stroke()
 
-      blit(ctx, pinS(col, dpr), ox, oy, 11 * scaleK, 0.92)
+      blit(ctx, pinS(pinCol, dpr), ox, oy, 11 * scaleK, 0.92)
       if (isAskStatus(n.status)) {
         const q = ((T / 2.6) + idx * 0.3) % 1
         ctx.strokeStyle = NEURAL_PALETTE.ask
@@ -2454,22 +3153,24 @@ export function renderOverviewFrame(
     const c = card.model.counts
     const fullParts: string[] = []
     if (c.working) fullParts.push(`${c.working} working`)
+    else if (card.model.leadActive) fullParts.push(card.model.lead.status === 'thinking' ? 'lead thinking' : 'lead working')
     if (c.returning) fullParts.push(`${c.returning} returning`)
     if (c.failed) fullParts.push(`${c.failed} failed`)
     if (c.settled) fullParts.push(`${c.settled} settled`)
-    const fullSub = fullParts.length ? fullParts.join(' · ') : card.model.hasMotion ? 'solo lead active' : 'idle'
+    const fullSub = fullParts.length ? fullParts.join(' · ') : 'idle'
     const subFont = `600 9px ${MONO}`
     let sub = fullSub
     if (fullParts.length && measure(fullSub, subFont) > card.cellW - 14) {
       const compactParts: string[] = []
       if (c.working) compactParts.push(`${c.working} work`)
+      else if (card.model.leadActive) compactParts.push('lead work')
       if (c.returning) compactParts.push(`${c.returning} ret`)
       if (c.failed) compactParts.push(`${c.failed} fail`)
       if (c.settled) compactParts.push(`${c.settled} done`)
       sub = compactParts.join(' · ')
     }
     ctx.font = subFont
-    ctx.fillStyle = hasWait ? NEURAL_PALETTE.ask : c.working ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted
+    ctx.fillStyle = hasWait ? NEURAL_PALETTE.ask : c.working || card.model.leadActive ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted
     ctx.globalAlpha = 0.82
     ctx.fillText(fitText(sub, ctx.font, card.cellW - 14), card.cx, card.cellY + card.cellH - 6)
   }
@@ -2492,7 +3193,10 @@ export function hitOverviewSession(cards: readonly OverviewSessionEntry[], x: nu
 export interface LiveCosmosSystem {
   sessionId: string
   title: string
+  project: string | null
   state: NeuralRenderState
+  targetCx: number
+  targetCy: number
   budget: number
   labelY: number
   isFallbackIdle: boolean
@@ -2500,6 +3204,7 @@ export interface LiveCosmosSystem {
 
 export interface LiveCosmosState {
   systems: LiveCosmosSystem[]
+  slotOrder: string[]
   viewport: NeuralViewport
   hasMotion: boolean
   isFallbackIdle: boolean
@@ -2510,6 +3215,26 @@ export interface LiveCosmosState {
 export interface LiveTarget {
   sessionId: string
   nodeId: string | null
+}
+
+/** True only when two sessions explicitly share a named workspace/project (never empty or "No project"). */
+export function sameRealProject(a: string | null | undefined, b: string | null | undefined): boolean {
+  const pa = a?.trim() ?? ''
+  const pb = b?.trim() ?? ''
+  if (!pa || !pb) return false
+  if (pa.toLowerCase() === 'no project' || pb.toLowerCase() === 'no project') return false
+  return pa === pb
+}
+
+/** Pairs of adjacent Live systems that belong to the same real project and earn a subtle constellation bridge. */
+export function liveCosmosBridges(cosmos: LiveCosmosState): [number, number][] {
+  const pairs: [number, number][] = []
+  for (let i = 0; i < cosmos.systems.length - 1; i++) {
+    if (sameRealProject(cosmos.systems[i].state.model.project, cosmos.systems[i + 1].state.model.project)) {
+      pairs.push([i, i + 1])
+    }
+  }
+  return pairs
 }
 
 function cosmosAnchors(count: number, width: number, height: number): [number, number][] {
@@ -2572,6 +3297,7 @@ export function buildLiveCosmos(
   prevStatesMap: Map<string, NeuralRenderState>,
   clock: number,
   animated: boolean,
+  prevSlotOrder: readonly string[] = [],
 ): LiveCosmosState {
   const entries = sessions
     .map(s => {
@@ -2588,16 +3314,56 @@ export function buildLiveCosmos(
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
 
   const working = entries.filter(e => e.model.hasMotion)
-  working.sort((a, b) => {
-    const waitDiff = Number(b.model.counts.needsYou > 0) - Number(a.model.counts.needsYou > 0)
-    if (waitDiff !== 0) return waitDiff
-    const workDiff = (b.model.counts.working + b.model.counts.returning) - (a.model.counts.working + a.model.counts.returning)
-    if (workDiff !== 0) return workDiff
-    return b.updatedAt - a.updatedAt
-  })
 
-  const isFallbackIdle = working.length === 0
-  let chosen = working
+  // Stable spatial slot ordering: never re-sort by volatile updatedAt/counts; keep active positions locked and cluster new additions by real project.
+  let ordered: typeof working
+  if (prevSlotOrder.length > 0 && working.length > 0) {
+    const workingById = new Map(working.map(w => [w.session.id, w]))
+    ordered = []
+    for (const id of prevSlotOrder) {
+      const w = workingById.get(id)
+      if (w) {
+        ordered.push(w)
+        workingById.delete(id)
+      }
+    }
+    const additions = [...workingById.values()].sort((a, b) =>
+      (a.model.project ?? '').localeCompare(b.model.project ?? '') ||
+      a.session.startTime - b.session.startTime ||
+      a.session.id.localeCompare(b.session.id),
+    )
+    for (const add of additions) {
+      let insertAt = -1
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        if (sameRealProject(ordered[i].model.project, add.model.project)) {
+          insertAt = i + 1
+          break
+        }
+      }
+      if (insertAt >= 0) ordered.splice(insertAt, 0, add)
+      else ordered.push(add)
+    }
+  } else {
+    const groupKey = (e: (typeof working)[number]) => {
+      const p = e.model.project?.trim() ?? ''
+      return p && p.toLowerCase() !== 'no project' ? `proj:${p}` : `solo:${e.session.id}`
+    }
+    const groups = new Map<string, typeof working>()
+    for (const w of working) {
+      const k = groupKey(w)
+      const list = groups.get(k)
+      if (list) list.push(w)
+      else groups.set(k, [w])
+    }
+    const sortedGroups = [...groups.values()].map(list =>
+      list.sort((a, b) => a.session.startTime - b.session.startTime || a.session.id.localeCompare(b.session.id)),
+    )
+    sortedGroups.sort((a, b) => a[0].session.startTime - b[0].session.startTime || a[0].session.id.localeCompare(b[0].session.id))
+    ordered = sortedGroups.flat()
+  }
+
+  const isFallbackIdle = ordered.length === 0
+  let chosen = ordered
   if (isFallbackIdle && entries.length) {
     const sorted = [...entries].sort((a, b) => b.updatedAt - a.updatedAt)
     chosen = [sorted[0]]
@@ -2606,19 +3372,37 @@ export function buildLiveCosmos(
   const maxSystems = viewport.width < 520 ? 6 : 8
   const slice = chosen.slice(0, maxSystems)
   if (!slice.length) {
-    return { systems: [], viewport, hasMotion: false, isFallbackIdle, totalWorking: 0, totalNeedsYou: 0 }
+    return { systems: [], slotOrder: [], viewport, hasMotion: false, isFallbackIdle, totalWorking: 0, totalNeedsYou: 0 }
   }
 
   if (slice.length === 1) {
     const item = slice[0]
     const prev = prevStatesMap.get(item.session.id) ?? null
     const state = layoutNeuralScene(item.model, viewport, prev)
+    const targetCx = state.cx
+    const targetCy = state.cy
+    if (prev && animated && prev.viewport.width === viewport.width && prev.viewport.height === viewport.height) {
+      state.cx = prev.cx
+      state.cy = prev.cy
+      updateNeuralOrbits(state, clock, animated)
+    }
     detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated)
     prevStatesMap.set(item.session.id, state)
     const labelY = clamp(state.cy + state.ry + 18, 28, viewport.height - 16)
     const budget = Math.max(state.rx, state.ry)
     return {
-      systems: [{ sessionId: item.session.id, title: item.model.title, state, budget, labelY, isFallbackIdle }],
+      systems: [{
+        sessionId: item.session.id,
+        title: item.model.title,
+        project: item.model.project,
+        state,
+        targetCx,
+        targetCy,
+        budget,
+        labelY,
+        isFallbackIdle,
+      }],
+      slotOrder: isFallbackIdle ? [] : [item.session.id],
       viewport,
       hasMotion: item.model.hasMotion,
       isFallbackIdle,
@@ -2634,14 +3418,14 @@ export function buildLiveCosmos(
 
   for (let i = 0; i < slice.length; i++) {
     const item = slice[i]
-    const [cx, cy] = anchors[i]
+    const [targetCx, targetCy] = anchors[i]
     let minPairDist = Infinity
     for (let j = 0; j < anchors.length; j++) {
       if (i === j) continue
-      const d = Math.hypot(cx - anchors[j][0], cy - anchors[j][1])
+      const d = Math.hypot(targetCx - anchors[j][0], targetCy - anchors[j][1])
       if (d < minPairDist) minPairDist = d
     }
-    const wallClear = Math.min(cx - 12, viewport.width - 12 - cx, cy - 12, viewport.height - 34 - cy)
+    const wallClear = Math.min(targetCx - 12, viewport.width - 12 - targetCx, targetCy - 12, viewport.height - 34 - targetCy)
     const budget = Math.max(28, Math.min(wallClear, minPairDist * 0.45))
     const k = clamp(budget / 135, 0.52, 0.96)
     const shellR = clamp(budget * (item.model.solo ? 0.50 : item.model.dust.length >= 24 ? 0.50 : 0.42), 18, 86)
@@ -2649,17 +3433,25 @@ export function buildLiveCosmos(
     const ry = Math.min(budget * 0.86, shellR + Math.max(14, budget * 0.30))
 
     const prev = prevStatesMap.get(item.session.id) ?? null
-    const state = layoutNeuralScene(item.model, viewport, prev, { cx, cy, rx, ry, shellR, k })
+    const state = layoutNeuralScene(item.model, viewport, prev, { cx: targetCx, cy: targetCy, rx, ry, shellR, k })
+    if (prev && animated && prev.viewport.width === viewport.width && prev.viewport.height === viewport.height) {
+      state.cx = prev.cx
+      state.cy = prev.cy
+      updateNeuralOrbits(state, clock, animated)
+    }
     detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated)
     prevStatesMap.set(item.session.id, state)
 
-    const labelY = clamp(cy + ry + 15, cy + shellR + 14, viewport.height - 18)
+    const labelY = clamp(state.cy + ry + 15, state.cy + shellR + 14, viewport.height - 18)
     totalWorking += item.model.counts.working
     totalNeedsYou += item.model.counts.needsYou
     systems.push({
       sessionId: item.session.id,
       title: item.model.title,
+      project: item.model.project,
       state,
+      targetCx,
+      targetCy,
       budget,
       labelY,
       isFallbackIdle: false,
@@ -2668,6 +3460,7 @@ export function buildLiveCosmos(
 
   return {
     systems,
+    slotOrder: slice.map(s => s.session.id),
     viewport,
     hasMotion: systems.some(s => s.state.model.hasMotion),
     isFallbackIdle: false,
@@ -2683,10 +3476,26 @@ export function stepLiveCosmos(
   hoverTarget: LiveTarget | null,
   selectedTarget: LiveTarget | null,
 ): void {
+  const snap = motion === 'still'
+  const lerp = snap ? 1 : Math.min(1, 1 - Math.exp(-9 * Math.max(0, dtSec)))
+  const single = cosmos.systems.length === 1
   for (const sys of cosmos.systems) {
+    const s = sys.state
+    const dx = sys.targetCx - s.cx
+    const dy = sys.targetCy - s.cy
+    if (snap || Math.hypot(dx, dy) <= 0.5) {
+      s.cx = sys.targetCx
+      s.cy = sys.targetCy
+    } else {
+      s.cx += dx * lerp
+      s.cy += dy * lerp
+    }
+    sys.labelY = single
+      ? clamp(s.cy + s.ry + 18, 28, cosmos.viewport.height - 16)
+      : clamp(s.cy + s.ry + 15, s.cy + s.model.shell.r + 14, cosmos.viewport.height - 18)
     const hId = hoverTarget?.sessionId === sys.sessionId ? hoverTarget.nodeId : null
     const sId = selectedTarget?.sessionId === sys.sessionId ? selectedTarget.nodeId : null
-    stepNeuralSimulation(sys.state, dtSec, motion, hId, sId)
+    stepNeuralSimulation(s, dtSec, motion, hId, sId)
   }
 }
 
@@ -2695,7 +3504,8 @@ export function paintLiveCosmosBackdrop(g: CanvasRenderingContext2D, cosmos: Liv
   const { width, height } = cosmos.viewport
   if (cosmos.systems.length === 1) {
     const s = cosmos.systems[0].state
-    paintNeuralBackdrop(g, width, height, s.cx, s.cy, s.model.shell.r, s.rx, s.ry, s.model.solo, s.model.hasSubLeads, s.narrow)
+    const brandCol = s.model.counts.needsYou > 0 ? NEURAL_PALETTE.ask : BRAND_META[s.model.leadBrand].primary
+    paintNeuralBackdrop(g, width, height, s.cx, s.cy, s.model.shell.r, s.rx, s.ry, s.model.solo, s.model.hasSubLeads, s.narrow, brandCol)
     return
   }
 
@@ -2715,13 +3525,14 @@ export function paintLiveCosmosBackdrop(g: CanvasRenderingContext2D, cosmos: Liv
     }
   }
 
-  // Overlapping soft ambient nebula halos per working system (zero boxy cards!)
+  // Overlapping soft ambient nebula halos per working system (tinted by Lead brand)
   for (const sys of cosmos.systems) {
     const { cx, cy, model, rx, ry, narrow } = sys.state
     const ask = model.counts.needsYou > 0
+    const haloCol = ask ? NEURAL_PALETTE.ask : BRAND_META[model.leadBrand].primary
     const rad = Math.max(sys.budget * 1.35, 95)
     const neb = g.createRadialGradient(cx, cy, 4, cx, cy, rad)
-    neb.addColorStop(0, rgba(ask ? NEURAL_PALETTE.ask : NEURAL_PALETTE.lead, 0.085))
+    neb.addColorStop(0, rgba(haloCol, 0.09))
     neb.addColorStop(0.45, rgba(NEURAL_PALETTE.run, 0.032))
     neb.addColorStop(1, 'rgba(0,0,0,0)')
     g.fillStyle = neb
@@ -2770,12 +3581,13 @@ export function renderLiveCosmosFrame(
   const T = live ? time : STILL_T
   const pills: { sessionId: string; pill: PlacedPill }[] = []
 
-  // Faint gossamer constellation bridges connecting adjacent active Leads seamlessly
-  if (cosmos.systems.length >= 2) {
+  // Connect adjacent active Leads ONLY when they belong to the same real workspace/project
+  const bridges = liveCosmosBridges(cosmos)
+  if (bridges.length > 0) {
     ctx.globalCompositeOperation = 'lighter'
-    for (let i = 0; i < cosmos.systems.length - 1; i++) {
+    for (const [i, j] of bridges) {
       const a = cosmos.systems[i].state
-      const b = cosmos.systems[i + 1].state
+      const b = cosmos.systems[j].state
       const dx = b.cx - a.cx, dy = b.cy - a.cy, len = Math.hypot(dx, dy) || 1
       const padA = a.model.shell.r * 1.05
       const padB = b.model.shell.r * 1.05
@@ -2784,9 +3596,9 @@ export function renderLiveCosmosFrame(
       const x0 = a.cx + ux * padA, y0 = a.cy + uy * padA
       const x1 = b.cx - ux * padB, y1 = b.cy - uy * padB
       ctx.strokeStyle = NEURAL_PALETTE.call
-      ctx.lineWidth = 0.7
-      ctx.globalAlpha = 0.1
-      ctx.setLineDash([2, 7])
+      ctx.lineWidth = 0.75
+      ctx.globalAlpha = 0.14
+      ctx.setLineDash([2, 6])
       ctx.beginPath()
       ctx.moveTo(x0, y0)
       ctx.lineTo(x1, y1)
@@ -2794,10 +3606,17 @@ export function renderLiveCosmosFrame(
       ctx.setLineDash([])
       if (live) {
         const ph = ((T * 0.14 + i * 0.37) % 1 + 1) % 1
-        blit(ctx, pinS(NEURAL_PALETTE.call, dpr), x0 + (x1 - x0) * ph, y0 + (y1 - y0) * ph, 8, 0.35)
+        blit(ctx, pinS(NEURAL_PALETTE.call, dpr), x0 + (x1 - x0) * ph, y0 + (y1 - y0) * ph, 8, 0.38)
       }
     }
   }
+
+  const realProjects = new Set(
+    cosmos.systems
+      .map(s => s.project?.trim() ?? '')
+      .filter(p => p.length > 0 && p.toLowerCase() !== 'no project'),
+  )
+  const multiProject = realProjects.size >= 2
 
   const focusSysId =
     (hoverTarget?.nodeId ? hoverTarget.sessionId : null) ??
@@ -2826,12 +3645,19 @@ export function renderLiveCosmosFrame(
       const parts: string[] = []
       if (c.needsYou) parts.push(`▲ ${c.needsYou} needs you`)
       if (c.working) parts.push(`${c.working} working`)
+      else if (sys.state.model.leadActive) parts.push(sys.state.model.lead.status === 'thinking' ? 'lead thinking' : 'lead working')
       if (c.returning) parts.push(`${c.returning} ret`)
       if (c.failed) parts.push(`${c.failed} fail`)
       if (c.settled) parts.push(`${c.settled} done`)
-      const sub = parts.length ? parts.join(' · ') : sys.state.model.hasMotion ? 'lead working' : 'idle'
+      const statusSummary = parts.length ? parts.join(' · ') : 'idle'
+      const hasProj = Boolean(sys.project && sys.project.toLowerCase() !== 'no project')
+      const sub = multiProject && hasProj ? `${sys.project} · ${statusSummary}` : statusSummary
       ctx.font = `600 9px ${MONO}`
-      ctx.fillStyle = c.needsYou > 0 ? NEURAL_PALETTE.ask : c.working > 0 ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted
+      ctx.fillStyle = c.needsYou > 0
+        ? NEURAL_PALETTE.ask
+        : c.working > 0 || sys.state.model.leadActive
+        ? NEURAL_PALETTE.run
+        : NEURAL_PALETTE.muted
       ctx.globalAlpha = 0.85 * sysDim
       ctx.fillText(fitText(sub, ctx.font, maxLabelW), sys.state.cx, sys.labelY + 11)
     }
