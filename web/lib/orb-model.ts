@@ -58,6 +58,7 @@ export interface OrbOverview {
   overflow: number
   crossEdges: OrbCrossEdge[]
   busy: boolean
+  standby: boolean
   line: string
 }
 
@@ -87,6 +88,56 @@ export function orbSummary(snapshot: TeamSnapshot): OrbSummary {
 const isWaitingStatus = (st: TeamAgentStatus) => st === 'waiting_approval' || st === 'waiting_input'
 const CROSS_RANK: Record<TeamCrossLink['kind'], number> = { send: 3, wait: 2, read: 1 }
 
+function latestTasksMap(snapshot: TeamSnapshot): Map<string, TeamTaskRow> {
+  const latestTasks = new Map<string, TeamTaskRow>()
+  for (const t of snapshot.tasks) {
+    const prev = latestTasks.get(t.childId)
+    if (!prev || compareTeamTaskRecency(t, prev) <= 0) latestTasks.set(t.childId, t)
+  }
+  return latestTasks
+}
+
+function selectActiveOrbSessions(snapshots: Record<string, TeamSnapshot>) {
+  const list = Object.values(snapshots)
+  const directActiveIds = new Set<string>()
+  const latestTasksBySession = new Map<string, Map<string, TeamTaskRow>>()
+
+  for (const snap of list) {
+    const latestTasks = latestTasksMap(snap)
+    latestTasksBySession.set(snap.sessionId, latestTasks)
+    const lead = snap.agents.find(a => a.role === 'lead') ?? snap.agents.find(a => !a.parentId) ?? snap.agents[0]
+    const leadActive = Boolean(lead && (isWorking(lead.status) || isWaitingStatus(lead.status)))
+    let workerActive = false
+    for (const agent of snap.agents) {
+      if (lead && agent.id === lead.id) continue
+      const delivery = latestTasks.get(agent.id)?.delivery
+      const returning = agent.status === 'done' && delivery === 'delivered'
+      const unackedFailure = agent.status === 'failed' && delivery !== 'received' && delivery !== 'delivered'
+      if (isWorking(agent.status) || isWaitingStatus(agent.status) || returning || unackedFailure) {
+        workerActive = true
+        break
+      }
+    }
+    if (leadActive || workerActive) directActiveIds.add(snap.sessionId)
+  }
+
+  const linkedPartnerIds = new Set<string>()
+  for (const snap of list) {
+    for (const link of snap.crossLinks ?? []) {
+      if (link.fromSessionId === link.toSessionId) continue
+      if (directActiveIds.has(link.fromSessionId) && snapshots[link.toSessionId]) {
+        linkedPartnerIds.add(link.toSessionId)
+      }
+      if (directActiveIds.has(link.toSessionId) && link.kind !== 'read' && snapshots[link.fromSessionId]) {
+        linkedPartnerIds.add(link.fromSessionId)
+      }
+    }
+  }
+
+  const includedIds = new Set<string>([...directActiveIds, ...linkedPartnerIds])
+  return { directActiveIds, linkedPartnerIds, includedIds, latestTasksBySession }
+}
+
 export function orbOverview(snapshots: Record<string, TeamSnapshot>, preferred: string | null): OrbOverview {
   const primary = pickOrbTeam(snapshots, preferred)
   const list = Object.values(snapshots)
@@ -104,20 +155,20 @@ export function orbOverview(snapshots: Record<string, TeamSnapshot>, preferred: 
       overflow: 0,
       crossEdges: [],
       busy: false,
+      standby: false,
       line: '› no team',
     }
   }
 
+  const { directActiveIds, includedIds, latestTasksBySession } = selectActiveOrbSessions(snapshots)
+
   const metaBySession = new Map<string, { node: OrbTeamNode; summary: OrbSummary; updatedAt: number; returningCount: number }>()
   for (const snap of list) {
+    if (!includedIds.has(snap.sessionId)) continue
     const summary = orbSummary(snap)
     const view = buildTeamView(snap, 'active')
     const lead = view.lead ?? snap.agents.find(a => a.role === 'lead' || !a.parentId) ?? snap.agents[0]
-    const latestTasks = new Map<string, TeamTaskRow>()
-    for (const t of snap.tasks) {
-      const prev = latestTasks.get(t.childId)
-      if (!prev || compareTeamTaskRecency(t, prev) <= 0) latestTasks.set(t.childId, t)
-    }
+    const latestTasks = latestTasksBySession.get(snap.sessionId) ?? latestTasksMap(snap)
     let returningCount = 0
     for (const agent of snap.agents) {
       if (lead && agent.id === lead.id) continue
@@ -160,32 +211,17 @@ export function orbOverview(snapshots: Record<string, TeamSnapshot>, preferred: 
     metaBySession.set(snap.sessionId, { node, summary, updatedAt: snap.updatedAt ?? 0, returningCount })
   }
 
-  const allMeta = [...metaBySession.values()]
-  const busyMeta = allMeta.filter(m => m.node.busy)
-  const linkedPartnerIds = new Set<string>()
-  for (const m of busyMeta) {
-    for (const link of snapshots[m.node.sessionId]?.crossLinks ?? []) {
-      if (link.fromSessionId === m.node.sessionId && metaBySession.has(link.toSessionId)) linkedPartnerIds.add(link.toSessionId)
-      if (link.toSessionId === m.node.sessionId && link.kind !== 'read' && metaBySession.has(link.fromSessionId)) linkedPartnerIds.add(link.fromSessionId)
-    }
-  }
-
-  let selectedMeta = allMeta.filter(m => m.node.busy || linkedPartnerIds.has(m.node.sessionId))
-  const workingTeams = busyMeta.length
-  const sortMeta = (a: (typeof allMeta)[number], b: (typeof allMeta)[number]) =>
+  const sortMeta = (a: { node: OrbTeamNode; updatedAt: number }, b: { node: OrbTeamNode; updatedAt: number }) =>
     Number(b.node.needsYou > 0) - Number(a.node.needsYou > 0)
     || Number(b.node.busy) - Number(a.node.busy)
+    || Number(b.node.alert !== null) - Number(a.node.alert !== null)
     || b.updatedAt - a.updatedAt
     || a.node.sessionId.localeCompare(b.node.sessionId)
 
-  if (selectedMeta.length > 0) {
-    selectedMeta.sort(sortMeta)
-    selectedMeta = selectedMeta.slice(0, 6)
-  } else {
-    selectedMeta = [...allMeta].sort(sortMeta).slice(0, 4)
-  }
-
+  const selectedMeta = [...metaBySession.values()].sort(sortMeta).slice(0, 6)
+  const standby = selectedMeta.length === 0
   const teams = selectedMeta.map(m => m.node)
+  const workingTeams = directActiveIds.size
   const shownIds = new Set(teams.map(t => t.sessionId))
 
   const crossMap = new Map<string, OrbCrossEdge>()
@@ -205,9 +241,9 @@ export function orbOverview(snapshots: Record<string, TeamSnapshot>, preferred: 
   }
   const crossEdges = [...crossMap.values()]
 
-  const totalWorkingWorkers = allMeta.reduce((sum, m) => sum + m.node.working, 0)
-  const totalNeedsYou = allMeta.reduce((sum, m) => sum + m.node.needsYou, 0)
-  const totalFailed = allMeta.reduce((sum, m) => sum + (m.node.alert === 'failed' ? 1 : 0), 0)
+  const totalWorkingWorkers = teams.reduce((sum, t) => sum + t.working, 0)
+  const totalNeedsYou = teams.reduce((sum, t) => sum + t.needsYou, 0)
+  const totalFailed = teams.reduce((sum, t) => sum + (t.alert === 'failed' ? 1 : 0), 0)
   const alert: OrbOverview['alert'] = totalNeedsYou > 0 ? 'waiting' : totalFailed > 0 ? 'failed' : null
   const busy = teams.some(t => t.busy)
 
@@ -217,7 +253,7 @@ export function orbOverview(snapshots: Record<string, TeamSnapshot>, preferred: 
     const singleSummary = metaBySession.get(teams[0].sessionId)?.summary
     dots = singleSummary?.dots ?? []
     overflow = singleSummary?.overflow ?? 0
-  } else {
+  } else if (teams.length > 1) {
     const candidates: Array<{ dot: OrbDot; rank: number }> = []
     for (const t of teams) {
       const snap = snapshots[t.sessionId]
@@ -258,20 +294,20 @@ export function orbOverview(snapshots: Record<string, TeamSnapshot>, preferred: 
   }
 
   let line: string
-  if (teams.length === 1) {
+  if (standby) {
+    line = '› click to prompt'
+  } else if (teams.length === 1) {
     line = metaBySession.get(teams[0].sessionId)!.summary.line
-  } else if (workingTeams > 0) {
-    line = totalWorkingWorkers > 0
-      ? `› ${workingTeams} teams working · ${totalWorkingWorkers} active`
-      : `› ${workingTeams} teams live`
+  } else if (totalWorkingWorkers > 0) {
+    line = `› ${workingTeams} teams working · ${totalWorkingWorkers} active`
   } else {
-    line = `› ${allMeta.length} teams idle`
+    line = `› ${workingTeams || teams.length} teams live`
   }
 
   return {
     primary,
     teams,
-    totalTeams: allMeta.length,
+    totalTeams: list.length,
     workingTeams,
     totalWorkingWorkers,
     totalNeedsYou,
@@ -281,6 +317,7 @@ export function orbOverview(snapshots: Record<string, TeamSnapshot>, preferred: 
     overflow,
     crossEdges,
     busy,
+    standby,
     line,
   }
 }
@@ -288,6 +325,8 @@ export function orbOverview(snapshots: Record<string, TeamSnapshot>, preferred: 
 export interface OrbGraphAgent extends TeamAgentRow {
   sessionId: string
   teamTitle: string
+  returning?: boolean
+  unackedFailure?: boolean
 }
 
 export interface OrbGraphCrossLink {
@@ -296,20 +335,30 @@ export interface OrbGraphCrossLink {
   kind: TeamCrossLink['kind']
 }
 
-/** Keep every agent in the feed and scope parent IDs to their own session. */
+/** Keep only active/attention teams and their cross-linked partners, or return standby when all are idle. */
 export function buildOrbGraph(
   snapshots: Record<string, TeamSnapshot>,
-): { agents: OrbGraphAgent[]; crossLinks: OrbGraphCrossLink[] } | null {
+): { agents: OrbGraphAgent[]; crossLinks: OrbGraphCrossLink[]; standby: boolean } | null {
+  const ordered = Object.values(snapshots).sort((a, b) => a.sessionId.localeCompare(b.sessionId))
+  if (!ordered.length) return null
+
+  const { includedIds, latestTasksBySession } = selectActiveOrbSessions(snapshots)
+  if (includedIds.size === 0) {
+    return { agents: [], crossLinks: [], standby: true }
+  }
+
   const agents: OrbGraphAgent[] = []
   const leadIdBySession = new Map<string, string>()
   const agentIds = new Set<string>()
-  const ordered = Object.values(snapshots).sort((a, b) => a.sessionId.localeCompare(b.sessionId))
-  for (const snapshot of ordered) {
+  const includedSnapshots = ordered.filter(snapshot => includedIds.has(snapshot.sessionId))
+
+  for (const snapshot of includedSnapshots) {
     const lead = snapshot.agents.find(agent => agent.role === 'lead')
       ?? snapshot.agents.find(agent => !agent.parentId)
       ?? snapshot.agents[0]
     if (!lead) continue
 
+    const latestTasks = latestTasksBySession.get(snapshot.sessionId) ?? latestTasksMap(snapshot)
     const ids = new Set(snapshot.agents.map(agent => agent.id))
     const scopedId = (id: string) => `${snapshot.sessionId}\0${id}`
     leadIdBySession.set(snapshot.sessionId, scopedId(lead.id))
@@ -319,6 +368,9 @@ export function buildOrbGraph(
         ? agent.parentId
         : lead.id
       const id = scopedId(agent.id)
+      const delivery = latestTasks.get(agent.id)?.delivery
+      const returning = !isLead && agent.status === 'done' && delivery === 'delivered'
+      const unackedFailure = !isLead && agent.status === 'failed' && delivery !== 'received' && delivery !== 'delivered'
       agentIds.add(id)
       agents.push({
         ...agent,
@@ -327,13 +379,15 @@ export function buildOrbGraph(
         role: isLead ? 'lead' : 'worker',
         sessionId: snapshot.sessionId,
         teamTitle: snapshot.title,
+        returning,
+        unackedFailure,
       })
     }
   }
-  if (!agents.length) return null
+  if (!agents.length) return { agents: [], crossLinks: [], standby: true }
 
   const dedupCross = new Map<string, OrbGraphCrossLink>()
-  for (const snapshot of ordered) {
+  for (const snapshot of includedSnapshots) {
     for (const link of snapshot.crossLinks ?? []) {
       if (link.fromSessionId === link.toSessionId) continue
       const fromLead = leadIdBySession.get(link.fromSessionId)
@@ -351,5 +405,5 @@ export function buildOrbGraph(
     }
   }
 
-  return { agents, crossLinks: [...dedupCross.values()] }
+  return { agents, crossLinks: [...dedupCross.values()], standby: false }
 }

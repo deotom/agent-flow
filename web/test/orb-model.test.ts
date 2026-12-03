@@ -229,13 +229,38 @@ describe('orbOverview multi-team constellation', () => {
     assert.equal(overview.busy, true)
   })
 
-  it('keeps busy false on all-idle fallback while showing recent teams for 0 FPS idle gating', () => {
+  it('enters standby without showing old idle teams when every session is idle', () => {
     const idleA = team([lead({ status: 'idle' })], [], { sessionId: 't3:a', title: 'Idle A', active: false, updatedAt: 10 })
     const idleB = team([lead({ status: 'idle' })], [], { sessionId: 't3:b', title: 'Idle B', active: false, updatedAt: 20 })
     const overview = orbOverview({ 't3:a': idleA, 't3:b': idleB }, null)
-    assert.equal(overview.teams.length, 2)
+    assert.equal(overview.standby, true)
+    assert.equal(overview.teams.length, 0)
     assert.equal(overview.busy, false)
     assert.equal(overview.workingTeams, 0)
+    assert.equal(overview.totalTeams, 2)
+  })
+
+  it('keeps idle-lead teams out of standby while an unacknowledged failed or waiting worker exists', () => {
+    const idleOld = team([lead({ status: 'idle' })], [], { sessionId: 't3:idle', title: 'Old Idle', active: false, updatedAt: 5 })
+    const failTeam = team(
+      [lead({ status: 'idle' }), agent('w-fail', { status: 'failed' })],
+      [task('w-fail', { status: 'failed', delivery: 'none' })],
+      { sessionId: 't3:fail', title: 'Failed Team', active: false, updatedAt: 10 },
+    )
+    const waitTeam = team(
+      [lead({ status: 'idle' }), agent('w-wait', { status: 'waiting_approval' })],
+      [],
+      { sessionId: 't3:wait', title: 'Wait Team', active: false, updatedAt: 12 },
+    )
+    const over = orbOverview({ 't3:idle': idleOld, 't3:fail': failTeam, 't3:wait': waitTeam }, null)
+    assert.equal(over.standby, false)
+    assert.deepEqual(over.teams.map(t => t.sessionId), ['t3:wait', 't3:fail'])
+    const graph = buildOrbGraph({ 't3:idle': idleOld, 't3:fail': failTeam, 't3:wait': waitTeam })!
+    assert.equal(graph.standby, false)
+    assert.deepEqual(
+      graph.agents.filter(a => a.role === 'lead').map(a => a.sessionId),
+      ['t3:fail', 't3:wait'],
+    )
   })
 
   it('mirrors single-team orbSummary when one team is present', () => {
@@ -308,7 +333,9 @@ describe('the unified Orb graph', () => {
     assert.ok(Math.abs(o0.orbitF - o1.orbitF) >= 0.14, '2 active Orb sub-agents must occupy distinct orbital radii')
     const orbDiffY = Math.abs(o0.orbitIncY - o1.orbitIncY)
     assert.ok(Math.min(orbDiffY, Math.PI - orbDiffY) >= 0.8, '2 active Orb sub-agents must separate orbital roll angles')
-    assert.ok(Math.hypot(leadPoint.x, leadPoint.y) < Math.hypot(workerPoint.x, workerPoint.y))
+    assert.equal(workerPoint.kind, 'shell')
+    assert.ok(Math.hypot(workerPoint.ux, workerPoint.uy, workerPoint.uz) > 0.7)
+    assert.ok(scene.orbitWorkers.every(w => Math.hypot(leadPoint.x, leadPoint.y) < Math.hypot(w.x, w.y)))
     assert.ok(Math.hypot(leadPoint.x, leadPoint.y) < Math.hypot(runnerPoint.x, runnerPoint.y))
     assert.equal(hitOrbConstellation(scene, leadPoint.x, leadPoint.y)?.id, 't3:b\0lead')
     const workerHit = hitOrbConstellation(scene, workerPoint.x, workerPoint.y)
@@ -412,6 +439,106 @@ describe('the unified Orb graph', () => {
       drawOrbConstellation(ctx, revScene, 2.0, 't3:a\0a-run', 2, 0.1, -0.1, bursts)
       assert.equal(liveGradients, 0)
       assert.equal(maxShadowBlur, 0)
+    } finally {
+      clearNeuralSpriteCaches()
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document
+      else (globalThis as { document?: unknown }).document = prevDoc
+    }
+  })
+
+  it('excludes unrelated idle teams, avoids padding done scouts into outer orbit, and renders Dormant Resonance Sphere in standby', () => {
+    const idleSnapshots: Record<string, TeamSnapshot> = {}
+    for (let i = 0; i < 8; i++) {
+      idleSnapshots[`t3:idle-${i}`] = team(
+        [lead({ status: 'idle' }), agent('done-w', { status: 'done' })],
+        [task('done-w', { delivery: 'received' })],
+        { sessionId: `t3:idle-${i}`, title: `Idle ${i}`, active: false, updatedAt: i + 1 },
+      )
+    }
+
+    const doneFive = Array.from({ length: 5 }, (_, i) => agent(`done-${i}`, { status: 'done' }))
+    const doneFiveTasks = doneFive.map(a => task(a.id, { delivery: 'received' }))
+    const cross = [{ fromSessionId: 't3:active', fromAgentId: 'lead', toSessionId: 't3:partner', toAgentId: 'partner-w', kind: 'send' as const, updatedAt: 99 }]
+    const activeTeam = team(
+      [lead({ status: 'thinking' }), agent('work-w', { status: 'running' }), ...doneFive],
+      [task('work-w', { status: 'working', delivery: 'none' }), ...doneFiveTasks],
+      { sessionId: 't3:active', title: 'Active Lead', active: true, updatedAt: 100, crossLinks: cross },
+    )
+    const partnerTeam = team(
+      [lead({ status: 'idle' }), agent('partner-w', { status: 'done' })],
+      [task('partner-w', { delivery: 'received' })],
+      { sessionId: 't3:partner', title: 'Partner Origin', active: false, updatedAt: 90, crossLinks: cross },
+    )
+
+    const graph = buildOrbGraph({ ...idleSnapshots, 't3:active': activeTeam, 't3:partner': partnerTeam })!
+    assert.equal(graph.standby, false)
+    const scene = layoutOrbConstellation(graph.agents, graph.crossLinks)
+    assert.equal(scene.standby, false)
+    assert.equal(scene.core.length, 2, 'only active Lead and cross-linked partner Lead enter Orb core (never all 10)')
+    assert.equal(scene.orbitWorkers.length, 2, 'only active/cross-linked workers enter outer orbit without padding done scouts to 10')
+    assert.deepEqual(
+      scene.orbitWorkers.map(w => w.agent.id).sort(),
+      ['t3:active\0work-w', 't3:partner\0partner-w'],
+    )
+    assert.equal(scene.shellWorkers.length, 5, 'only active team settled workers form the inner 3D shell')
+
+    const standbyGraph = buildOrbGraph(idleSnapshots)!
+    assert.equal(standbyGraph.standby, true)
+    assert.deepEqual(standbyGraph.agents, [])
+    assert.deepEqual(standbyGraph.crossLinks, [])
+
+    const standbyScene = layoutOrbConstellation(standbyGraph.agents, standbyGraph.crossLinks)
+    assert.equal(standbyScene.standby, true)
+    assert.equal(standbyScene.core.length, 0)
+    assert.equal(standbyScene.orbitWorkers.length, 0)
+    assert.equal(standbyScene.decorVerts.length, 24)
+    assert.equal(hitOrbConstellation(standbyScene, 0, 0), null)
+
+    stepOrbConstellation(standbyScene, 1.5)
+    assert.ok(standbyScene.decorVerts.some(v => Math.hypot(v.x - v.homeX, v.y - v.homeY) > 0.1))
+
+    let liveGradients = 0
+    let maxShadowBlur = 0
+    const mockCtx = () => {
+      const target: Record<string, unknown> = {
+        fillStyle: '#000',
+        strokeStyle: '#000',
+        globalAlpha: 1,
+        lineWidth: 1,
+        lineCap: 'butt',
+        font: '11px sans-serif',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        globalCompositeOperation: 'source-over',
+        measureText: (txt: string) => ({ width: txt.length * 6 }),
+        createLinearGradient: () => { liveGradients++; return { addColorStop() {} } },
+        createRadialGradient: () => { liveGradients++; return { addColorStop() {} } },
+      }
+      let blur = 0
+      Object.defineProperty(target, 'shadowBlur', {
+        get: () => blur,
+        set: (v: number) => { blur = v; if (v > maxShadowBlur) maxShadowBlur = v },
+      })
+      return new Proxy(target, {
+        get(o, p) { return p in o ? o[p as string] : () => {} },
+        set(o, p, v) { o[p as string] = v; return true },
+      }) as unknown as CanvasRenderingContext2D
+    }
+
+    const prevDoc = (globalThis as { document?: unknown }).document
+    clearNeuralSpriteCaches()
+    ;(globalThis as { document?: unknown }).document = {
+      createElement: () => ({ width: 0, height: 0, getContext: () => mockCtx() }),
+    }
+    try {
+      const warmCtx = mockCtx()
+      drawOrbConstellation(warmCtx, standbyScene, 1.0, null, 2, 0.1, -0.1, [], 0.2)
+      liveGradients = 0
+      maxShadowBlur = 0
+      const ctx = mockCtx()
+      drawOrbConstellation(ctx, standbyScene, 2.0, null, 2, 0.1, -0.1, [], 0.8)
+      assert.equal(liveGradients, 0, 'Standby Dormant Resonance Sphere must allocate 0 live gradients once sprites are cached')
+      assert.equal(maxShadowBlur, 0, 'Standby Dormant Resonance Sphere must never set shadowBlur')
     } finally {
       clearNeuralSpriteCaches()
       if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document

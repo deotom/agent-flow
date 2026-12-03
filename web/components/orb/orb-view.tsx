@@ -102,6 +102,7 @@ const CAPTION_HEIGHT = 36
 const CAPTION_WIDTH = 206
 
 function orbAccent(overview: OrbOverview): string {
+  if (overview.standby) return '#9cb4a8'
   if (overview.alert === 'waiting') return NEURAL_PALETTE.ask
   if (overview.alert === 'failed') return NEURAL_PALETTE.fail
   return overview.busy ? NEURAL_PALETTE.run : NEURAL_PALETTE.settle
@@ -119,16 +120,36 @@ function contextRemaining(context: { used: number; max: number } | null | undefi
   return Math.round(Math.max(0, Math.min(1, 1 - context.used / context.max)) * 100)
 }
 
-function drawCaption(ctx: CanvasRenderingContext2D, overview: OrbOverview, color: string, workerCount: number) {
-  const multi = overview.totalTeams > 1
-  const heading = multi ? `${overview.totalTeams} teams · ${workerCount} sub-agents` : overview.primary?.title || 'Team'
-  const detail = overview.alert === 'waiting' ? `${overview.totalNeedsYou} need you`
-    : overview.alert === 'failed' ? `${overview.totalFailed} with failures`
-    : overview.line.replace(/^›\s*/, '')
+function drawCaption(ctx: CanvasRenderingContext2D, overview: OrbOverview, color: string) {
+  let heading: string
+  let detail: string
+  if (overview.standby) {
+    heading = 'All quiet'
+    detail = 'Click to prompt'
+  } else if (overview.teams.length === 1) {
+    heading = overview.teams[0].title || 'Team'
+    detail = overview.alert === 'waiting'
+      ? `${overview.totalNeedsYou} need you`
+      : overview.alert === 'failed'
+      ? `${overview.totalFailed} failed`
+      : overview.line.replace(/^›\s*/, '')
+  } else {
+    const linkedExtra = Math.max(0, overview.teams.length - overview.workingTeams)
+    heading = linkedExtra > 0 && overview.workingTeams > 0
+      ? `${overview.workingTeams} active · +${linkedExtra} linked`
+      : `${overview.teams.length} active teams`
+    detail = overview.alert === 'waiting'
+      ? `${overview.totalNeedsYou} need you`
+      : overview.alert === 'failed'
+      ? `${overview.totalFailed} with failures`
+      : overview.totalWorkingWorkers > 0
+      ? `${overview.totalWorkingWorkers} sub-agents working`
+      : 'Leads working'
+  }
 
   ctx.save()
   ctx.fillStyle = 'rgba(12, 14, 13, 0.86)'
-  ctx.strokeStyle = rgba(color, 0.48)
+  ctx.strokeStyle = rgba(color, overview.standby ? 0.38 : 0.48)
   ctx.lineWidth = 1
   ctx.beginPath()
   ctx.roundRect(-CAPTION_WIDTH / 2, CAPTION_TOP, CAPTION_WIDTH, CAPTION_HEIGHT, 9)
@@ -218,13 +239,18 @@ export function OrbView() {
     const graph = buildOrbGraph(feed.snapshots)
     return graph ? layoutOrbConstellation(graph.agents, graph.crossLinks) : null
   }, [feed.snapshots])
-  const snapshot = overview.primary
+  const activePrimary = !overview.standby && overview.teams[0]
+    ? feed.snapshots[overview.teams[0].sessionId] ?? overview.primary
+    : null
+  const snapshot = activePrimary ?? overview.primary
   const teams = useMemo(() => Object.values(feed.snapshots), [feed.snapshots])
-  const leadAgent = snapshot?.agents.find(agent => agent.role === 'lead')
-  const reply = snapshot ? feed.replies[snapshot.sessionId] ?? null : null
+  const leadAgent = activePrimary?.agents.find(agent => agent.role === 'lead')
+  const reply = activePrimary ? feed.replies[activePrimary.sessionId] ?? null : null
   const latest = useRef({ overview, scene, health: feed.health, reply })
   latest.current = { overview, scene, health: feed.health, reply }
   const replyHover = useRef(false)
+  const sphereHoverRef = useRef(false)
+  const hoverGlowRef = useRef(0)
   const hoverNodeRef = useRef<string | null>(null)
   const tiltRef = useRef({ x: 0, y: 0, targetX: 0, targetY: 0 })
   const prevLeadStateRef = useRef<Map<string, TeamAgentStatus> | null>(null)
@@ -330,9 +356,11 @@ export function OrbView() {
         if (!animate) {
           tiltRef.current.x = 0
           tiltRef.current.y = 0
+          hoverGlowRef.current = 0
         } else {
           tiltRef.current.x += (tiltRef.current.targetX - tiltRef.current.x) * 0.22
           tiltRef.current.y += (tiltRef.current.targetY - tiltRef.current.y) * 0.22
+          hoverGlowRef.current += ((sphereHoverRef.current ? 1 : 0) - hoverGlowRef.current) * 0.18
         }
         ctx.globalAlpha = health === 'ok' ? 1 : 0.55
         const nowMs = performance.now()
@@ -368,8 +396,9 @@ export function OrbView() {
           tiltRef.current.x,
           tiltRef.current.y,
           activeBursts,
+          hoverGlowRef.current,
         )
-        drawCaption(ctx, current, color, graph.links.length)
+        drawCaption(ctx, current, color)
 
         if (answer) {
           if (answer.text !== replyKey) { replyKey = answer.text; replyAlpha = 0 }
@@ -449,6 +478,7 @@ export function OrbView() {
         const px = (event.clientX - rect.left) / scaleRef.current - CENTER.x
         const py = (event.clientY - rect.top) / scaleRef.current - CENTER.y
         const inSphere = Math.hypot(px, py) <= ORB_RADIUS
+        sphereHoverRef.current = inSphere
         if (inSphere) {
           tiltRef.current.targetY = Math.max(-0.24, Math.min(0.24, (px / ORB_RADIUS) * 0.24))
           tiltRef.current.targetX = Math.max(-0.24, Math.min(0.24, (-py / ORB_RADIUS) * 0.24))
@@ -486,6 +516,7 @@ export function OrbView() {
       clickTimer = window.setTimeout(() => setExpanded(value => !value), 260)
     }
     const leave = () => {
+      sphereHoverRef.current = false
       tiltRef.current.targetX = 0
       tiltRef.current.targetY = 0
       if (hoverNodeRef.current !== null) {
@@ -534,11 +565,22 @@ export function OrbView() {
   const remaining = contextRemaining(leadAgent?.context ?? null)
   const leadDetail = leadAgent ? [leadAgent.runtime && leadAgent.model ? `${leadAgent.runtime}::${leadAgent.model}` : leadAgent.model,
     remaining === null ? null : `ctx ${remaining}% left`].filter(Boolean).join(' · ') : ''
-  const title = snapshot
-    ? overview.totalTeams > 1
-      ? `${overview.totalTeams} teams · ${overview.line.replace(/^›\s*/, '')}\nClick to prompt · double-click to open Agent Flow · right-click for options`
-      : `${snapshot.title}${leadDetail ? `\n${leadDetail}` : ''}\nClick to prompt · double-click to open Agent Flow · right-click for options`
+  const title = !overview.primary
+    ? 'Agent Flow'
+    : overview.standby
+    ? `All quiet${overview.totalTeams > 0 ? ` · ${overview.totalTeams} idle` : ''}\nClick to prompt · double-click to open Agent Flow · right-click for options`
+    : overview.teams.length > 1
+    ? `${overview.teams.length} active teams · ${overview.line.replace(/^›\s*/, '')}\nClick to prompt · double-click to open Agent Flow · right-click for options`
+    : activePrimary
+    ? `${activePrimary.title}${leadDetail ? `\n${leadDetail}` : ''}\nClick to prompt · double-click to open Agent Flow · right-click for options`
     : 'Agent Flow'
+  const ariaLabel = !overview.primary
+    ? 'No T3 team'
+    : overview.standby
+    ? 'Agent Flow: All quiet · Click to prompt'
+    : overview.teams.length > 1
+    ? `${overview.teams.length} active teams: ${overview.line}`
+    : `${overview.teams[0].title}: ${overview.line}`
   baseTitle.current = title
   useEffect(() => { if (canvas.current && !hoverTitle.current) canvas.current.title = title }, [title])
   const open = expanded && canSendPrompts()
@@ -552,7 +594,7 @@ export function OrbView() {
     : { width: panelWidth, marginTop: -6 }
   return (
     <div style={{ position: 'relative', width: '100%', height: '100vh', background: 'transparent' }}>
-      <canvas ref={canvas} aria-label={overview.primary ? `${overview.totalTeams > 1 ? `${overview.totalTeams} teams` : overview.primary.title}: ${overview.line}` : 'No T3 team'}
+      <canvas ref={canvas} aria-label={ariaLabel}
         style={{ position: place ? 'absolute' : 'relative', left: place?.left ?? 0, top: place?.top ?? 0,
           width: ORB_SIZE.width * scale, height: ORB_SIZE.height * scale, display: 'block', cursor: 'grab', background: 'transparent' }} />
       {open && (
