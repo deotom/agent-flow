@@ -1168,6 +1168,99 @@ describe('NeuralShellGraph SSR & CSS guards', () => {
       for (let i = 0; i < 4; i++) stepNeuralSimulation(sFail, 0.5, 'full', null, null)
       assert.equal(sFail.leadEffects.length, 0, 'fail effect must expire cleanly')
 
+      // Brand-new sub-agent launch creates emerge rays from parent without prior dust presence
+      const sSubSpawn = layoutNeuralScene(
+        buildNeuralModel(
+          makeTeam(
+            [makeLead({ status: 'running' }), makeAgent('fresh-w', { status: 'running' })],
+            [makeTask('fresh-w', { status: 'working', delivery: 'none' })],
+            't3:life',
+            'Lifecycle',
+          ),
+        ),
+        vp,
+        sRun,
+      )
+      detectSettledTransitions(sRun, sSubSpawn, 6.5, true, true)
+      assert.equal(sSubSpawn.emerges.length, 1, 'brand-new sub-agent must trigger launch emerge ray')
+      assert.equal(sSubSpawn.emerges[0].startX, sRun.cx)
+      assert.equal(sSubSpawn.emerges[0].startY, sRun.cy)
+      assert.ok(sSubSpawn.corePulse >= 0.72)
+      stepNeuralSimulation(sSubSpawn, 0.3, 'full', null, null)
+      renderNeuralFrame(liveCtx, sSubSpawn, 6.8, 'full', null, null, 2)
+
+      // Live Cosmos: initial load suppresses spawn burst, brand-new Lead fires ignite+emerge, finishing Lead lingers in departing until complete+merge expire
+      const sAlpha: SessionInfo = { id: 't3:alpha', label: 'Alpha', status: 'active', startTime: 1, lastActivityTime: 10 }
+      const sBeta: SessionInfo = { id: 't3:beta', label: 'Beta', status: 'active', startTime: 2, lastActivityTime: 20 }
+      const sGamma: SessionInfo = { id: 't3:gamma', label: 'Gamma', status: 'active', startTime: 3, lastActivityTime: 30 }
+      const snapAlpha = makeTeam([makeLead({ status: 'running' })], [], 't3:alpha', 'Alpha')
+      const snapBeta = makeTeam(
+        [makeLead({ status: 'running' }), makeAgent('bw', { status: 'running' })],
+        [makeTask('bw', { status: 'working', delivery: 'none' })],
+        't3:beta',
+        'Beta',
+      )
+      const snapGamma = makeTeam(
+        [makeLead({ status: 'thinking' }), makeAgent('gw', { status: 'running' })],
+        [makeTask('gw', { status: 'working', delivery: 'none' })],
+        't3:gamma',
+        'Gamma',
+      )
+      const cosmosStates = new Map<string, NeuralRenderState>()
+      const cosmosInit = buildLiveCosmos(
+        [sAlpha, sBeta],
+        { 't3:alpha': snapAlpha, 't3:beta': snapBeta },
+        vp,
+        cosmosStates,
+        1.0,
+        true,
+        [],
+        [],
+        false,
+      )
+      assert.ok(cosmosInit.systems.every(s => s.state.leadEffects.length === 0 && s.state.emerges.length === 0), 'initial Live Cosmos must not replay spawn bursts')
+
+      const cosmosSpawn = buildLiveCosmos(
+        [sAlpha, sBeta, sGamma],
+        { 't3:alpha': snapAlpha, 't3:beta': snapBeta, 't3:gamma': snapGamma },
+        vp,
+        cosmosStates,
+        2.0,
+        true,
+        cosmosInit.slotOrder,
+        cosmosInit.departing,
+        true,
+      )
+      const gammaSys = cosmosSpawn.systems.find(s => s.sessionId === 't3:gamma')!
+      assert.deepEqual(gammaSys.state.leadEffects.map(e => e.kind), ['ignite'])
+      assert.equal(gammaSys.state.emerges.length, 1, 'new Lead in Live Cosmos must also ignite initial active sub-agents')
+
+      const snapBetaDone = makeTeam(
+        [makeLead({ status: 'idle' }), makeAgent('bw', { status: 'done' })],
+        [makeTask('bw', { status: 'done', delivery: 'received' })],
+        't3:beta',
+        'Beta',
+      )
+      const cosmosDepart = buildLiveCosmos(
+        [sAlpha, sBeta, sGamma],
+        { 't3:alpha': snapAlpha, 't3:beta': snapBetaDone, 't3:gamma': snapGamma },
+        vp,
+        cosmosStates,
+        3.0,
+        true,
+        cosmosSpawn.slotOrder,
+        cosmosSpawn.departing,
+        true,
+      )
+      assert.equal(cosmosDepart.systems.some(s => s.sessionId === 't3:beta'), false)
+      assert.equal(cosmosDepart.departing.length, 1)
+      const depBeta = cosmosDepart.departing[0]
+      assert.deepEqual(depBeta.state.leadEffects.map(e => e.kind), ['complete'])
+      assert.equal(depBeta.state.merges.length, 1)
+      renderLiveCosmosFrame(liveCtx, cosmosDepart, 3.25, 'full', null, null, 2)
+      for (let i = 0; i < 6; i++) stepLiveCosmos(cosmosDepart, 0.4, 'full', null, null)
+      assert.equal(cosmosDepart.departing.length, 0, 'departing Lead must clean up cleanly after complete+merge expire')
+
       assert.equal(liveRec.gradients, 0)
       assert.equal(liveRec.maxShadowBlur, 0)
       assert.ok(offscreens.length > 0 && offscreens.every(r => r.maxShadowBlur === 0))

@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { ORB_MAX_DOTS, buildOrbGraph, orbOverview, orbSummary, pickOrbTeam } from '../lib/orb-model'
-import { drawOrbConstellation, hitOrbConstellation, layoutOrbConstellation, stepOrbConstellation } from '../components/orb/orb-constellation'
+import { drawOrbConstellation, hitOrbConstellation, layoutOrbConstellation, stepOrbConstellation, type OrbLeadBurst, type OrbWorkerBurst } from '../components/orb/orb-constellation'
 import { clearNeuralSpriteCaches } from '../components/agent-visualizer/canvas/neural-shell/sprites'
 import { teamSnapshotsIn } from '../hooks/use-team-feed'
 import type { TeamActivity, TeamAgentRow, TeamSnapshot, TeamTaskRow } from '../lib/team-types'
@@ -531,14 +531,24 @@ describe('the unified Orb graph', () => {
       createElement: () => ({ width: 0, height: 0, getContext: () => mockCtx() }),
     }
     try {
+      const workerBursts: OrbWorkerBurst[] = [
+        { workerId: 't3:active\0work-w', parentId: 't3:active\0lead', kind: 'spawn', p: 0.4, color: '#f0b356', accent: '#4de0d2', fromX: 0, fromY: 0, toX: 60, toY: 20 },
+        { workerId: 't3:active\0done-w', parentId: 't3:active\0lead', kind: 'settle', p: 0.55, color: '#4de0d2', accent: '#62e8bc', fromX: 70, fromY: -20, toX: 30, toY: 10 },
+        { workerId: 't3:active\0fail-w', parentId: 't3:active\0lead', kind: 'fail', p: 0.35, color: '#f06f77', accent: '#ffb338', fromX: -50, fromY: 30, toX: 0, toY: 0 },
+      ]
+      const departedLeadBursts: OrbLeadBurst[] = [
+        { leadId: 't3:departed\0lead', effect: { kind: 'complete', p: 0.55, color: '#f7dca0', accent: '#4de0d2', seed: 0.4 }, x: 14, y: -8 },
+      ]
       const warmCtx = mockCtx()
-      drawOrbConstellation(warmCtx, standbyScene, 1.0, null, 2, 0.1, -0.1, [], 0.2)
+      drawOrbConstellation(warmCtx, scene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.4, workerBursts)
+      drawOrbConstellation(warmCtx, standbyScene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.2, workerBursts)
       liveGradients = 0
       maxShadowBlur = 0
       const ctx = mockCtx()
-      drawOrbConstellation(ctx, standbyScene, 2.0, null, 2, 0.1, -0.1, [], 0.8)
-      assert.equal(liveGradients, 0, 'Standby Dormant Resonance Sphere must allocate 0 live gradients once sprites are cached')
-      assert.equal(maxShadowBlur, 0, 'Standby Dormant Resonance Sphere must never set shadowBlur')
+      drawOrbConstellation(ctx, scene, 1.5, null, 2, 0.1, -0.1, departedLeadBursts, 0.5, workerBursts)
+      drawOrbConstellation(ctx, standbyScene, 2.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.8, workerBursts)
+      assert.equal(liveGradients, 0, 'Active + Standby Orb with Lead and sub-agent bursts must allocate 0 live gradients once sprites are cached')
+      assert.equal(maxShadowBlur, 0, 'Active + Standby Orb with Lead and sub-agent bursts must never set shadowBlur')
     } finally {
       clearNeuralSpriteCaches()
       if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document

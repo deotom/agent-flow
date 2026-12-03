@@ -29,6 +29,21 @@ import { drawBrandLeadMark, drawBrandNodeGlyph, drawLatticeShard, drawLeadBurst,
 export interface OrbLeadBurst {
   leadId: string
   effect: LeadTransition
+  x?: number
+  y?: number
+}
+
+export interface OrbWorkerBurst {
+  workerId: string
+  parentId: string | null
+  kind: 'spawn' | 'settle' | 'fail'
+  p: number
+  color: string
+  accent: string
+  fromX: number
+  fromY: number
+  toX: number
+  toY: number
 }
 
 const TEAM_COLORS = ['#79bbff', '#ffc477', '#73e7ca', '#c8adff', '#f6a3bd', '#d4e991']
@@ -1642,6 +1657,188 @@ function drawOrbStandbyCore(
   ctx.fill()
 }
 
+function drawOrbWorkerBurst(
+  ctx: CanvasRenderingContext2D,
+  burst: OrbWorkerBurst,
+  scene: OrbConstellationScene,
+  T: number,
+  dpr: number,
+  baseAlpha: number,
+): void {
+  const p = clamp(burst.p, 0, 1)
+  if (p <= 0 || p >= 1) return
+  ctx.save()
+  ctx.globalCompositeOperation = 'lighter'
+
+  if (burst.kind === 'fail') {
+    const sx = scene.byId.get(burst.workerId)?.x ?? burst.fromX
+    const sy = scene.byId.get(burst.workerId)?.y ?? burst.fromY
+    const easeF = 1 - Math.pow(1 - p, 2.2)
+    const fade = Math.pow(1 - p, 1.65) * baseAlpha
+    ctx.strokeStyle = NEURAL_PALETTE.fail
+    ctx.lineWidth = 1.2
+    ctx.globalAlpha = fade * 0.85
+    for (let i = 0; i < 3; i++) {
+      const a0 = T * 1.1 + (i * TAU) / 3
+      ctx.beginPath()
+      ctx.arc(sx, sy, 5 + easeF * 20, a0, a0 + 1.05)
+      ctx.stroke()
+    }
+    for (let i = 0; i < 4; i++) {
+      const ang = (i * TAU) / 4 + hash01(`${burst.workerId}:f`) * TAU
+      const rTick = 4 + easeF * 18
+      blit(ctx, pinS(NEURAL_PALETTE.fail, dpr), sx + Math.cos(ang) * rTick, sy + Math.sin(ang) * rTick, 7.5, fade * 0.9)
+    }
+    ctx.restore()
+    return
+  }
+
+  const liveParent = burst.parentId ? scene.byId.get(burst.parentId) : undefined
+  const liveWorker = scene.byId.get(burst.workerId)
+  const sx = burst.kind === 'spawn' ? (liveParent?.x ?? burst.fromX) : burst.fromX
+  const sy = burst.kind === 'spawn' ? (liveParent?.y ?? burst.fromY) : burst.fromY
+  const ex = burst.kind === 'spawn' ? (liveWorker?.x ?? burst.toX) : (liveWorker?.x ?? liveParent?.x ?? burst.toX)
+  const ey = burst.kind === 'spawn' ? (liveWorker?.y ?? burst.toY) : (liveWorker?.y ?? liveParent?.y ?? burst.toY)
+  const dx = ex - sx
+  const dy = ey - sy
+  const dist = Math.hypot(dx, dy) || 1
+  const nx = -dy / dist
+  const ny = dx / dist
+  const side = hash01(`${burst.workerId}wb`) >= 0.5 ? 1 : -1
+  const bow = Math.min(20, dist * 0.24) * side
+  const mx = (sx + ex) * 0.5 + nx * bow
+  const my = (sy + ey) * 0.5 + ny * bow
+  const qxy = (t: number): [number, number] => {
+    const w = 1 - t
+    return [w * w * sx + 2 * w * t * mx + t * t * ex, w * w * sy + 2 * w * t * my + t * t * ey]
+  }
+
+  if (burst.kind === 'spawn') {
+    if (p < 0.45) {
+      const rq = p / 0.45
+      ctx.strokeStyle = burst.accent
+      ctx.lineWidth = 1.05
+      ctx.globalAlpha = 0.78 * (1 - rq) * baseAlpha
+      ctx.beginPath()
+      ctx.arc(sx, sy, 3.5 + rq * 16, 0, TAU)
+      ctx.stroke()
+    }
+    const e = 1 - Math.pow(1 - p, 3)
+    const [hx, hy] = qxy(e)
+    const [tx, ty] = qxy(clamp(e - 0.24, 0, 1))
+    ctx.lineCap = 'round'
+    ctx.strokeStyle = mixHex(burst.accent, '#ffffff', 0.3)
+    ctx.lineWidth = 1.35
+    ctx.globalAlpha = (1 - p * 0.65) * 0.8 * baseAlpha
+    ctx.beginPath()
+    ctx.moveTo(tx, ty)
+    ctx.lineTo(hx, hy)
+    ctx.stroke()
+    blit(ctx, glowS(burst.accent, dpr), hx, hy, 26, (1 - p * 0.45) * 0.52 * baseAlpha)
+    blit(ctx, pinS(burst.accent, dpr), hx, hy, 11 - p * 3, (1 - p * 0.35) * 0.94 * baseAlpha)
+    if (p >= 0.55) {
+      const aq = clamp((p - 0.55) / 0.45, 0, 1)
+      ctx.strokeStyle = burst.accent
+      ctx.lineWidth = 1.0
+      ctx.globalAlpha = 0.72 * (1 - aq) * baseAlpha
+      ctx.beginPath()
+      ctx.arc(ex, ey, 4.5 + aq * 13, 0, TAU)
+      ctx.stroke()
+    }
+    ctx.restore()
+    return
+  }
+
+  // Settle comet zooming from outer orbit back into the inner shell / Lead
+  if (p < 0.28) {
+    const rq = p / 0.28
+    ctx.strokeStyle = burst.accent
+    ctx.lineWidth = 1.0
+    ctx.globalAlpha = 0.72 * (1 - rq) * baseAlpha
+    ctx.beginPath()
+    ctx.arc(sx, sy, 4 + rq * 16, 0, TAU)
+    ctx.stroke()
+  }
+  if (p >= 0.08 && p <= 0.82) {
+    const u = clamp((p - 0.08) / 0.74, 0, 1)
+    const e = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2
+    const spriteCol = e < 0.5 ? burst.accent : burst.color
+    const curCol = mixHex(burst.accent, burst.color, e)
+    ctx.strokeStyle = curCol
+    ctx.lineWidth = 0.65
+    ctx.globalAlpha = 0.2 * (1 - Math.abs(u * 2 - 1) * 0.5) * baseAlpha
+    ctx.beginPath()
+    ctx.moveTo(sx, sy)
+    ctx.quadraticCurveTo(mx, my, ex, ey)
+    ctx.stroke()
+
+    const segs = 10
+    const span = 0.26
+    const pts: [number, number][] = []
+    for (let i = 0; i <= segs; i++) pts.push(qxy(clamp(e - span * (i / segs), 0, 1)))
+    ctx.lineCap = 'round'
+    for (let i = 0; i < segs; i++) {
+      const f = 1 - i / segs
+      ctx.strokeStyle = mixHex(curCol, '#ffffff', f * 0.45)
+      ctx.globalAlpha = 0.8 * f * f * baseAlpha
+      ctx.lineWidth = 1.35 * f + 0.4
+      ctx.beginPath()
+      ctx.moveTo(pts[i][0], pts[i][1])
+      ctx.lineTo(pts[i + 1][0], pts[i + 1][1])
+      ctx.stroke()
+    }
+    const [hx0, hy0] = pts[0]
+    blit(ctx, glowS(spriteCol, dpr), hx0, hy0, 26, 0.52 * baseAlpha)
+    blit(ctx, pinS(spriteCol, dpr), hx0, hy0, 13, 0.95 * baseAlpha)
+    for (let s = 1; s <= 3; s++) {
+      const [px, py] = qxy(clamp(e - 0.045 * s, 0, 1))
+      const jit = (hash01(`${burst.workerId}${s}${Math.floor(T * 10)}`) - 0.5) * 4
+      blit(ctx, pinS(spriteCol, dpr), px + nx * jit, py + ny * jit, 7 - s, 0.55 * (1 - s / 4) * baseAlpha)
+    }
+  }
+  if (p >= 0.72) {
+    const q = clamp((p - 0.72) / 0.28, 0, 1)
+    blit(ctx, glowS(burst.color, dpr), ex, ey, 22 + q * 18, Math.sin(q * Math.PI) * 0.68 * baseAlpha)
+    ctx.strokeStyle = mixHex(burst.color, '#ffffff', 0.35)
+    ctx.lineWidth = 1.05
+    ctx.globalAlpha = 0.82 * (1 - q) * baseAlpha
+    ctx.beginPath()
+    ctx.arc(ex, ey, 3 + q * 15, 0, TAU)
+    ctx.stroke()
+    const px = liveParent?.x ?? 0
+    const py = liveParent?.y ?? 0
+    const ix = ex + (px - ex) * q
+    const iy = ey + (py - ey) * q
+    blit(ctx, pinS(NEURAL_PALETTE.lead, dpr), ix, iy, 11, 0.9 * Math.sin(q * Math.PI) * baseAlpha)
+  }
+  ctx.restore()
+}
+
+function drawOrbLifecycleBursts(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  leadBursts: readonly OrbLeadBurst[],
+  workerBursts: readonly OrbWorkerBurst[],
+  T: number,
+  dpr: number,
+  baseAlpha: number,
+): void {
+  if (workerBursts.length) {
+    for (const wb of workerBursts) drawOrbWorkerBurst(ctx, wb, scene, T, dpr, baseAlpha)
+  }
+  if (leadBursts.length) {
+    for (const burst of leadBursts) {
+      const target = scene.byId.get(burst.leadId)
+      const bx = target ? target.x : burst.x
+      const by = target ? target.y : burst.y
+      if (bx === undefined || by === undefined) continue
+      const effScale = target ? Math.max(0.55, target.orbitScale) : 0.78
+      const burstR = target ? 44 * Math.max(0.65, target.orbitScale) : 42
+      drawLeadBurst(ctx, bx, by, burstR, effScale, burst.effect, T, dpr, baseAlpha)
+    }
+  }
+}
+
 export function drawOrbConstellation(
   ctx: CanvasRenderingContext2D,
   scene: OrbConstellationScene,
@@ -1652,6 +1849,7 @@ export function drawOrbConstellation(
   viewTiltY = 0,
   leadBursts: readonly OrbLeadBurst[] = [],
   hoverGlow = 0,
+  workerBursts: readonly OrbWorkerBurst[] = [],
 ): void {
   const focus = hovered ? scene.byId.get(hovered) : undefined
   const live = time !== null
@@ -1669,6 +1867,7 @@ export function drawOrbConstellation(
     drawOrbShellHalf(ctx, scene, T, live, undefined, baseAlpha, dpr, 'back', hoverGlow)
     drawOrbStandbyCore(ctx, T, live, baseAlpha, dpr, hoverGlow)
     drawOrbShellHalf(ctx, scene, T, live, undefined, baseAlpha, dpr, 'front', hoverGlow)
+    drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha)
     ctx.restore()
     ctx.globalCompositeOperation = 'source-over'
     ctx.globalAlpha = 1
@@ -1689,15 +1888,8 @@ export function drawOrbConstellation(
   drawOrbOuterPass(ctx, scene, T, live, focus, baseAlpha, dpr, 'front', viewTiltX, viewTiltY)
   drawOrbCrossEdges(ctx, scene, T, live, focus, baseAlpha, dpr)
 
-  // 8. Lead start / finish / failure lifecycle bursts centered cleanly on each triggering Lead
-  if (leadBursts.length) {
-    for (const burst of leadBursts) {
-      const target = scene.byId.get(burst.leadId)
-      if (!target) continue
-      const effScale = Math.max(0.55, target.orbitScale)
-      drawLeadBurst(ctx, target.x, target.y, 44 * Math.max(0.65, target.orbitScale), effScale, burst.effect, T, dpr, baseAlpha)
-    }
-  }
+  // 8. Lead & Sub-agent start / finish / failure lifecycle bursts
+  drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha)
 
   // 9. Hover delegation beam + glass pill callout
   if (focus) drawHoverFocusCallout(ctx, scene, focus, baseAlpha, dpr)

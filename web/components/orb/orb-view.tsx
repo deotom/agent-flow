@@ -7,20 +7,24 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTeamFeed, type TeamReply } from '@/hooks/use-team-feed'
 import { buildOrbGraph, orbOverview, type OrbOverview } from '@/lib/orb-model'
 import { isWorking, statusText } from '@/lib/team-model'
-import type { TeamAgentStatus } from '@/lib/team-types'
+import type { TeamAgentStatus, TeamSnapshot } from '@/lib/team-types'
 import {
   BRAND_META,
+  EMERGE_DURATION_SEC,
   LEAD_COMPLETE_DURATION_SEC,
   LEAD_FAIL_DURATION_SEC,
   LEAD_IGNITE_DURATION_SEC,
+  MERGE_DURATION_SEC,
   NEURAL_PALETTE,
+  TAU,
   hash01,
   resolveBrand,
   rgba,
   statusColor,
   type LeadTransition,
+  type NeuralStatus,
 } from '../agent-visualizer/canvas/neural-shell/types'
-import { ORB_RADIUS, drawOrbConstellation, hitOrbConstellation, layoutOrbConstellation, type OrbLeadBurst } from './orb-constellation'
+import { ORB_RADIUS, drawOrbConstellation, hitOrbConstellation, layoutOrbConstellation, type OrbLeadBurst, type OrbWorkerBurst } from './orb-constellation'
 import { PromptBar } from '@/components/prompt/prompt-bar'
 import { canNotifyDesktop, canSendPrompts, notifyDesktop } from '@/lib/desktop-actions'
 import { collectAttentionAlerts, createAttentionTracker, formatAttentionNotification, readAttentionNotifyEnabled } from '@/lib/attention-notify'
@@ -95,6 +99,186 @@ export function orbAnimationDelay(
   if (health !== 'ok' || hidden) return null
   const dense = pointCount > 250
   return hasWorking || hasBursts ? (dense ? 45 : 33) : (dense ? 90 : 66)
+}
+
+export interface OrbAgentLifecycleMeta {
+  status: TeamAgentStatus
+  parentId: string | null
+  runtime: TeamSnapshot['agents'][number]['runtime']
+  model: string | null
+}
+
+export interface OrbTimedLeadBurst {
+  leadId: string
+  kind: LeadTransition['kind']
+  startedAt: number
+  color: string
+  accent: string
+  seed: number
+  x?: number
+  y?: number
+}
+
+export type OrbTimedWorkerBurst = OrbWorkerBurst & { startedAt: number }
+
+const toOrbNeuralStatus = (st: TeamAgentStatus): NeuralStatus => (st === 'done' ? 'received' : st)
+
+const fallbackOrbitPos = (id: string) => {
+  const a = hash01(`${id}:ang`) * TAU
+  return { x: Math.cos(a) * 78, y: Math.sin(a) * 56 }
+}
+
+const fallbackShellPos = (id: string) => {
+  const a = hash01(`${id}:sh`) * TAU
+  return { x: Math.cos(a) * 52, y: Math.sin(a) * 44 }
+}
+
+/** Detect new-Lead ignite, Lead complete/fail, sub-agent spawn, and sub-agent settle/fail bursts for the Orb. */
+export function collectOrbLifecycleBursts(
+  prevLeads: ReadonlyMap<string, OrbAgentLifecycleMeta> | null,
+  prevWorkers: ReadonlyMap<string, OrbAgentLifecycleMeta> | null,
+  teams: readonly TeamSnapshot[],
+  lastPositions: ReadonlyMap<string, { x: number; y: number }>,
+  hydrated: boolean,
+  now: number,
+): {
+  nextLeads: Map<string, OrbAgentLifecycleMeta>
+  nextWorkers: Map<string, OrbAgentLifecycleMeta>
+  leadBursts: OrbTimedLeadBurst[]
+  workerBursts: OrbTimedWorkerBurst[]
+} {
+  const nextLeads = new Map<string, OrbAgentLifecycleMeta>()
+  const nextWorkers = new Map<string, OrbAgentLifecycleMeta>()
+
+  for (const snap of teams) {
+    const lead = snap.agents.find(a => a.role === 'lead') ?? snap.agents.find(a => !a.parentId) ?? snap.agents[0]
+    if (!lead) continue
+    const scopedLeadId = `${snap.sessionId}\0${lead.id}`
+    nextLeads.set(scopedLeadId, { status: lead.status, parentId: null, runtime: lead.runtime, model: lead.model })
+    for (const agent of snap.agents) {
+      if (agent.id === lead.id || agent.role === 'lead') continue
+      const scopedWorkerId = `${snap.sessionId}\0${agent.id}`
+      const parentRaw = agent.parentId && agent.parentId !== agent.id ? agent.parentId : lead.id
+      nextWorkers.set(scopedWorkerId, {
+        status: agent.status,
+        parentId: `${snap.sessionId}\0${parentRaw}`,
+        runtime: agent.runtime,
+        model: agent.model,
+      })
+    }
+  }
+
+  if (!hydrated || !prevLeads || !prevWorkers) {
+    return { nextLeads, nextWorkers, leadBursts: [], workerBursts: [] }
+  }
+
+  const leadBursts: OrbTimedLeadBurst[] = []
+  const workerBursts: OrbTimedWorkerBurst[] = []
+
+  const pushLead = (
+    leadId: string,
+    kind: LeadTransition['kind'],
+    color: string,
+    accent: string,
+    pos?: { x: number; y: number },
+  ) => {
+    leadBursts.push({
+      leadId,
+      kind,
+      startedAt: now,
+      color,
+      accent,
+      seed: hash01(`${leadId}:${kind}:${Math.floor(now)}`),
+      ...(pos ? { x: pos.x, y: pos.y } : {}),
+    })
+  }
+
+  for (const [leadId, cur] of nextLeads) {
+    const prev = prevLeads.get(leadId)
+    const brandCol = BRAND_META[resolveBrand(cur.runtime, cur.model)].primary
+    const pos = lastPositions.get(leadId)
+    if ((!prev && isWorking(cur.status)) || (prev && !isWorking(prev.status) && isWorking(cur.status))) {
+      pushLead(leadId, 'ignite', brandCol, statusColor(toOrbNeuralStatus(cur.status)), pos)
+    } else if (prev && isWorking(prev.status) && !isWorking(cur.status) && cur.status !== 'failed') {
+      pushLead(leadId, 'complete', NEURAL_PALETTE.call, brandCol, pos)
+    } else if (prev && prev.status !== 'failed' && cur.status === 'failed') {
+      pushLead(leadId, 'fail', NEURAL_PALETTE.fail, NEURAL_PALETTE.ask, pos)
+    }
+  }
+
+  for (const [leadId, prev] of prevLeads) {
+    if (nextLeads.has(leadId) || !isWorking(prev.status)) continue
+    const brandCol = BRAND_META[resolveBrand(prev.runtime, prev.model)].primary
+    const pos = lastPositions.get(leadId) ?? { x: 0, y: 0 }
+    pushLead(leadId, 'complete', NEURAL_PALETTE.call, brandCol, pos)
+  }
+
+  for (const [workerId, cur] of nextWorkers) {
+    const prev = prevWorkers.get(workerId)
+    const isWaiting = cur.status === 'waiting_approval' || cur.status === 'waiting_input'
+    const wasWorking = prev ? isWorking(prev.status) : false
+    const nowWorking = isWorking(cur.status)
+    const brand = resolveBrand(cur.runtime, cur.model)
+    const brandCol = BRAND_META[brand].primary
+    if ((!prev && (nowWorking || isWaiting)) || (prev && !wasWorking && nowWorking)) {
+      const fromPos = (cur.parentId ? lastPositions.get(cur.parentId) : undefined) ?? { x: 0, y: 0 }
+      const toPos = lastPositions.get(workerId) ?? fallbackOrbitPos(workerId)
+      workerBursts.push({
+        workerId,
+        parentId: cur.parentId,
+        kind: 'spawn',
+        p: 0,
+        startedAt: now,
+        color: brandCol,
+        accent: statusColor(toOrbNeuralStatus(cur.status)),
+        fromX: fromPos.x,
+        fromY: fromPos.y,
+        toX: toPos.x,
+        toY: toPos.y,
+      })
+    } else if (prev && wasWorking && !nowWorking) {
+      const fromPos = lastPositions.get(workerId) ?? fallbackOrbitPos(workerId)
+      const toPos = (cur.parentId ? lastPositions.get(cur.parentId) : undefined) ?? fallbackShellPos(workerId)
+      const isFail = cur.status === 'failed'
+      const rtCol = isFail ? NEURAL_PALETTE.fail : brand !== 'generic' ? brandCol : NEURAL_PALETTE.settle
+      workerBursts.push({
+        workerId,
+        parentId: cur.parentId,
+        kind: isFail ? 'fail' : 'settle',
+        p: 0,
+        startedAt: now,
+        color: rtCol,
+        accent: statusColor(toOrbNeuralStatus(prev.status)),
+        fromX: fromPos.x,
+        fromY: fromPos.y,
+        toX: toPos.x,
+        toY: toPos.y,
+      })
+    }
+  }
+
+  for (const [workerId, prev] of prevWorkers) {
+    if (nextWorkers.has(workerId) || !isWorking(prev.status)) continue
+    const fromPos = lastPositions.get(workerId) ?? fallbackOrbitPos(workerId)
+    const toPos = (prev.parentId ? lastPositions.get(prev.parentId) : undefined) ?? fallbackShellPos(workerId)
+    const brand = resolveBrand(prev.runtime, prev.model)
+    const rtCol = brand !== 'generic' ? BRAND_META[brand].primary : NEURAL_PALETTE.settle
+    workerBursts.push({
+      workerId,
+      parentId: prev.parentId,
+      kind: 'settle',
+      p: 0,
+      startedAt: now,
+      color: rtCol,
+      accent: statusColor(toOrbNeuralStatus(prev.status)),
+      fromX: fromPos.x,
+      fromY: fromPos.y,
+      toX: toPos.x,
+      toY: toPos.y,
+    })
+  }
+
+  return { nextLeads, nextWorkers, leadBursts, workerBursts }
 }
 
 const CAPTION_TOP = 113
@@ -253,45 +437,42 @@ export function OrbView() {
   const hoverGlowRef = useRef(0)
   const hoverNodeRef = useRef<string | null>(null)
   const tiltRef = useRef({ x: 0, y: 0, targetX: 0, targetY: 0 })
-  const prevLeadStateRef = useRef<Map<string, TeamAgentStatus> | null>(null)
-  const leadBurstsRef = useRef<Array<{ leadId: string; kind: LeadTransition['kind']; startedAt: number; color: string; accent: string; seed: number }>>([])
+  const prevLeadStateRef = useRef<Map<string, OrbAgentLifecycleMeta> | null>(null)
+  const prevWorkerStateRef = useRef<Map<string, OrbAgentLifecycleMeta> | null>(null)
+  const hydratedRef = useRef(false)
+  const lastPositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map())
+  const leadBurstsRef = useRef<OrbTimedLeadBurst[]>([])
+  const workerBurstsRef = useRef<OrbTimedWorkerBurst[]>([])
   const scheduleRenderRef = useRef<(() => void) | null>(null)
   const attentionTracker = useRef(createAttentionTracker())
 
   useEffect(() => {
-    const nextStates = new Map<string, TeamAgentStatus>()
     const now = performance.now()
-    for (const snap of teams) {
-      const lead = snap.agents.find(a => a.role === 'lead') ?? snap.agents.find(a => !a.parentId) ?? snap.agents[0]
-      if (!lead) continue
-      const scopedLeadId = `${snap.sessionId}\0${lead.id}`
-      nextStates.set(scopedLeadId, lead.status)
-      if (!prevLeadStateRef.current) continue
-      const prevStatus = prevLeadStateRef.current.get(scopedLeadId)
-      if (!prevStatus || prevStatus === lead.status) continue
-      const brandCol = BRAND_META[resolveBrand(lead.runtime, lead.model)].primary
-      const pushBurst = (kind: LeadTransition['kind'], color: string, accent: string) => {
-        if (leadBurstsRef.current.length >= 6) leadBurstsRef.current.shift()
-        leadBurstsRef.current.push({
-          leadId: scopedLeadId,
-          kind,
-          startedAt: now,
-          color,
-          accent,
-          seed: hash01(`${scopedLeadId}:${kind}:${Math.floor(now)}`),
-        })
-      }
-      if (!isWorking(prevStatus) && isWorking(lead.status)) {
-        const stCol = statusColor(lead.status)
-        pushBurst('ignite', brandCol, stCol)
-      } else if (isWorking(prevStatus) && !isWorking(lead.status) && lead.status !== 'failed') {
-        pushBurst('complete', NEURAL_PALETTE.call, brandCol)
-      } else if (prevStatus !== 'failed' && lead.status === 'failed') {
-        pushBurst('fail', NEURAL_PALETTE.fail, NEURAL_PALETTE.ask)
-      }
+    const { nextLeads, nextWorkers, leadBursts, workerBursts } = collectOrbLifecycleBursts(
+      prevLeadStateRef.current,
+      prevWorkerStateRef.current,
+      teams,
+      lastPositionsRef.current,
+      hydratedRef.current,
+      now,
+    )
+    for (const lb of leadBursts) {
+      if (leadBurstsRef.current.length >= 6) leadBurstsRef.current.shift()
+      leadBurstsRef.current.push(lb)
     }
-    if (teams.length || prevLeadStateRef.current) prevLeadStateRef.current = nextStates
-    if (leadBurstsRef.current.length) scheduleRenderRef.current?.()
+    for (const wb of workerBursts) {
+      if (workerBurstsRef.current.length >= 12) workerBurstsRef.current.shift()
+      workerBurstsRef.current.push(wb)
+    }
+    for (const key of lastPositionsRef.current.keys()) {
+      if (!nextLeads.has(key) && !nextWorkers.has(key)) lastPositionsRef.current.delete(key)
+    }
+    if (teams.length || prevLeadStateRef.current) {
+      hydratedRef.current = true
+      prevLeadStateRef.current = nextLeads
+      prevWorkerStateRef.current = nextWorkers
+    }
+    if (leadBurstsRef.current.length || workerBurstsRef.current.length) scheduleRenderRef.current?.()
   }, [teams])
 
   useEffect(() => {
@@ -381,12 +562,31 @@ export function OrbView() {
               activeBursts.push({
                 leadId: b.leadId,
                 effect: { kind: b.kind, p, color: b.color, accent: b.accent, seed: b.seed },
+                x: b.x,
+                y: b.y,
               })
             }
           }
         } else if (!animate) {
           leadBurstsRef.current = []
         }
+
+        const activeWorkerBursts: OrbWorkerBurst[] = []
+        if (animate && workerBurstsRef.current.length) {
+          for (let i = workerBurstsRef.current.length - 1; i >= 0; i--) {
+            const b = workerBurstsRef.current[i]
+            const durSec = b.kind === 'spawn' ? EMERGE_DURATION_SEC : b.kind === 'settle' ? MERGE_DURATION_SEC : 0.95
+            const p = (nowMs - b.startedAt) / (durSec * 1000)
+            if (p >= 1) {
+              workerBurstsRef.current.splice(i, 1)
+            } else {
+              activeWorkerBursts.push({ ...b, p })
+            }
+          }
+        } else if (!animate) {
+          workerBurstsRef.current = []
+        }
+
         drawOrbConstellation(
           ctx,
           graph,
@@ -397,7 +597,11 @@ export function OrbView() {
           tiltRef.current.y,
           activeBursts,
           hoverGlowRef.current,
+          activeWorkerBursts,
         )
+        for (const pt of graph.points) {
+          lastPositionsRef.current.set(pt.agent.id, { x: pt.x, y: pt.y })
+        }
         drawCaption(ctx, current, color)
 
         if (answer) {
@@ -412,7 +616,13 @@ export function OrbView() {
         }
         ctx.globalAlpha = 1
         if (health !== 'ok') drawHealthTag(ctx, health)
-        animDelayMs = orbAnimationDelay(health, document.hidden, graph.hasWorking, activeBursts.length > 0, graph.points.length)
+        animDelayMs = orbAnimationDelay(
+          health,
+          document.hidden,
+          graph.hasWorking,
+          activeBursts.length > 0 || activeWorkerBursts.length > 0,
+          graph.points.length,
+        )
       }
       const nextDelayMs = animDelayMs !== null && replyDelayMs !== null
         ? Math.min(animDelayMs, replyDelayMs)

@@ -351,6 +351,8 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
           engine.clock,
           animated,
           engine.liveSlotOrder,
+          engine.liveCosmos?.departing ?? [],
+          Boolean(engine.liveCosmos),
         )
         engine.liveSlotOrder = engine.liveCosmos.slotOrder
         engine.liveViewportKey = vpKey
@@ -360,7 +362,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       }
 
       const cosmos = engine.liveCosmos!
-      if (!cosmos.systems.length) {
+      if (!cosmos.systems.length && !cosmos.departing.length) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
         ctx.fillStyle = NEURAL_PALETTE.bgMid
         ctx.fillRect(0, 0, engine.width, engine.height)
@@ -370,9 +372,11 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       }
 
       hasMotion = cosmos.hasMotion
-      hasMerges = cosmos.systems.some(
-        s => s.state.merges.length > 0 || s.state.emerges.length > 0 || s.state.leadEffects.length > 0,
-      )
+      hasMerges =
+        cosmos.departing.length > 0 ||
+        cosmos.systems.some(
+          s => s.state.merges.length > 0 || s.state.emerges.length > 0 || s.state.leadEffects.length > 0,
+        )
       pulsingCore = cosmos.systems.some(s => s.state.corePulse > 0.005)
       const hasGlide = cosmos.systems.some(s => Math.hypot(s.state.cx - s.targetCx, s.state.cy - s.targetCy) > 0.5)
       const interval = neuralMotionInterval(hasMotion, {

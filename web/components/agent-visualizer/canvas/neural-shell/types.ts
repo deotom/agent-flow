@@ -347,8 +347,16 @@ export interface LiveCosmosSystem {
   isFallbackIdle: boolean
 }
 
+export interface LiveDepartingSystem {
+  sessionId: string
+  state: NeuralRenderState
+  elapsed: number
+  duration: number
+}
+
 export interface LiveCosmosState {
   systems: LiveCosmosSystem[]
+  departing: LiveDepartingSystem[]
   slotOrder: string[]
   viewport: NeuralViewport
   hasMotion: boolean

@@ -12,6 +12,9 @@ import { computeVisibleLabels, drawBrandLeadMark, drawBrandNodeGlyph, drawLattic
 import { blit, fitText, glowS, measure, paintNeuralBackdrop, pinS, rayS, roundRectPath } from './sprites'
 import {
   BRAND_META,
+  LEAD_COMPLETE_DURATION_SEC,
+  LEAD_FAIL_DURATION_SEC,
+  MERGE_DURATION_SEC,
   MONO,
   NEURAL_PALETTE,
   SANS,
@@ -19,6 +22,7 @@ import {
   TAU,
   clamp,
   easeIO,
+  hash01,
   isAskStatus,
   isMovingStatus,
   mixHex,
@@ -27,6 +31,7 @@ import {
   type LiveCosmosState,
   type LiveCosmosSystem,
   type LiveCrossTether,
+  type LiveDepartingSystem,
   type LiveTarget,
   type NeuralMotion,
   type NeuralNode,
@@ -370,6 +375,75 @@ function cosmosAnchors(count: number, width: number, height: number): [number, n
   return out
 }
 
+function collectDeparting(
+  prevSlotOrder: readonly string[],
+  prevDeparting: readonly LiveDepartingSystem[],
+  activeIds: ReadonlySet<string>,
+  entriesById: ReadonlyMap<string, { model: ReturnType<typeof buildNeuralModel> }>,
+  prevStatesMap: Map<string, NeuralRenderState>,
+  viewport: NeuralViewport,
+  clock: number,
+  animated: boolean,
+): LiveDepartingSystem[] {
+  if (!animated) return []
+  const departing: LiveDepartingSystem[] = []
+  const seen = new Set<string>()
+
+  for (const dep of prevDeparting) {
+    if (activeIds.has(dep.sessionId)) continue
+    if (dep.elapsed >= dep.duration && dep.state.leadEffects.length === 0 && dep.state.merges.length === 0) continue
+    departing.push(dep)
+    seen.add(dep.sessionId)
+  }
+
+  for (const sid of prevSlotOrder) {
+    if (activeIds.has(sid) || seen.has(sid)) continue
+    const prev = prevStatesMap.get(sid)
+    if (!prev) continue
+    const entry = entriesById.get(sid)
+    if (entry) {
+      const depState = layoutNeuralScene(entry.model, viewport, prev, {
+        cx: prev.cx,
+        cy: prev.cy,
+        rx: prev.rx,
+        ry: prev.ry,
+        shellR: prev.model.shell.r,
+        k: prev.k,
+      })
+      detectSettledTransitions(prev, depState, clock, false, true)
+      prevStatesMap.set(sid, depState)
+      if (depState.leadEffects.length > 0 || depState.merges.length > 0) {
+        const duration = Math.max(
+          depState.leadEffects.some(e => e.kind === 'complete') ? LEAD_COMPLETE_DURATION_SEC : 0,
+          depState.leadEffects.some(e => e.kind === 'fail') ? LEAD_FAIL_DURATION_SEC : 0,
+          depState.merges.length > 0 ? MERGE_DURATION_SEC : 0,
+          0.7,
+        )
+        departing.push({ sessionId: sid, state: depState, elapsed: 0, duration })
+        seen.add(sid)
+      }
+    } else if (prev.model.hasMotion) {
+      const isFail = prev.model.lead.status === 'failed'
+      const brandCol = BRAND_META[prev.model.leadBrand].primary
+      if (prev.leadEffects.length >= 3) prev.leadEffects.shift()
+      prev.leadEffects.push(
+        isFail
+          ? { kind: 'fail', p: 0, color: NEURAL_PALETTE.fail, accent: NEURAL_PALETTE.ask, seed: hash01(`${prev.model.lead.id}:fl:${Math.floor(clock * 10)}`) }
+          : { kind: 'complete', p: 0, color: NEURAL_PALETTE.call, accent: brandCol, seed: hash01(`${prev.model.lead.id}:cp:${Math.floor(clock * 10)}`) },
+      )
+      departing.push({
+        sessionId: sid,
+        state: prev,
+        elapsed: 0,
+        duration: isFail ? LEAD_FAIL_DURATION_SEC : LEAD_COMPLETE_DURATION_SEC,
+      })
+      seen.add(sid)
+    }
+  }
+
+  return departing
+}
+
 export function buildLiveCosmos(
   sessions: readonly SessionInfo[],
   teamSnapshots: Record<string, TeamSnapshot>,
@@ -378,6 +452,8 @@ export function buildLiveCosmos(
   clock: number,
   animated: boolean,
   prevSlotOrder: readonly string[] = [],
+  prevDeparting: readonly LiveDepartingSystem[] = [],
+  allowNewSpawns = prevStatesMap.size > 0,
 ): LiveCosmosState {
   const entries = sessions
     .map(s => {
@@ -392,6 +468,7 @@ export function buildLiveCosmos(
       }
     })
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+  const entriesById = new Map(entries.map(e => [e.session.id, e]))
 
   const activeDirect = entries.filter(e => e.model.hasMotion)
   const linkedPartnerIds = new Set<string>()
@@ -458,8 +535,10 @@ export function buildLiveCosmos(
 
   const maxSystems = viewport.width < 520 ? 6 : 8
   const slice = chosen.slice(0, maxSystems)
+  const activeIds = new Set(slice.map(s => s.session.id))
+  const departing = collectDeparting(prevSlotOrder, prevDeparting, activeIds, entriesById, prevStatesMap, viewport, clock, animated)
   if (!slice.length) {
-    return { systems: [], slotOrder: [], viewport, hasMotion: false, isFallbackIdle, totalWorking: 0, totalNeedsYou: 0 }
+    return { systems: [], departing, slotOrder: [], viewport, hasMotion: false, isFallbackIdle, totalWorking: 0, totalNeedsYou: 0 }
   }
 
   if (slice.length === 1) {
@@ -473,7 +552,9 @@ export function buildLiveCosmos(
       state.cy = prev.cy
       updateNeuralOrbits(state, clock, animated)
     }
-    detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated)
+    detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated, {
+      spawnAsNew: !prev && allowNewSpawns && !isFallbackIdle && item.model.hasMotion,
+    })
     prevStatesMap.set(item.session.id, state)
     const labelY = clamp(state.cy + state.ry + 24, 28, viewport.height - 16)
     const budget = Math.max(state.rx, state.ry)
@@ -489,6 +570,7 @@ export function buildLiveCosmos(
         labelY,
         isFallbackIdle,
       }],
+      departing,
       slotOrder: isFallbackIdle ? [] : [item.session.id],
       viewport,
       hasMotion: item.model.hasMotion,
@@ -526,7 +608,9 @@ export function buildLiveCosmos(
       state.cy = prev.cy
       updateNeuralOrbits(state, clock, animated)
     }
-    detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated)
+    detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated, {
+      spawnAsNew: !prev && allowNewSpawns && item.model.hasMotion,
+    })
     prevStatesMap.set(item.session.id, state)
 
     const labelY = clamp(state.cy + ry + 24, state.cy + shellR + 22, viewport.height - 18)
@@ -547,6 +631,7 @@ export function buildLiveCosmos(
 
   return {
     systems,
+    departing,
     slotOrder: slice.map(s => s.session.id),
     viewport,
     hasMotion: systems.some(s => s.state.model.hasMotion),
@@ -584,6 +669,19 @@ export function stepLiveCosmos(
     const hId = hoverTarget?.sessionId === sys.sessionId ? hoverTarget.nodeId : null
     const sId = selectedTarget?.sessionId === sys.sessionId ? selectedTarget.nodeId : null
     stepNeuralSimulation(s, dtSec, motion, hId, sId)
+  }
+
+  for (let i = cosmos.departing.length - 1; i >= 0; i--) {
+    const dep = cosmos.departing[i]
+    if (snap) {
+      cosmos.departing.splice(i, 1)
+      continue
+    }
+    stepNeuralSimulation(dep.state, dtSec, motion, null, null)
+    dep.elapsed += dtSec
+    if (dep.elapsed >= dep.duration && dep.state.leadEffects.length === 0 && dep.state.merges.length === 0) {
+      cosmos.departing.splice(i, 1)
+    }
   }
 }
 
@@ -1102,6 +1200,15 @@ export function renderLiveCosmosFrame(
     subCol: string
     w: number
   }> = []
+
+  for (const dep of cosmos.departing) {
+    const prog = clamp(dep.elapsed / Math.max(0.01, dep.duration), 0, 1)
+    const depDim = clamp(Math.pow(1 - prog, 0.65), 0.14, 1)
+    renderNeuralFrame(ctx, dep.state, time, motion, null, null, dpr, {
+      sysDim: depDim,
+      skipPills: true,
+    })
+  }
 
   for (const sys of cosmos.systems) {
     const baseFocusDim = !focusSysId || focusSysId === sys.sessionId ? 1 : 0.42

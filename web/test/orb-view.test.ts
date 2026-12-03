@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import {it} from 'node:test'
+import type { TeamSnapshot } from '../lib/team-types'
 const previousCss=require.extensions['.css']
 require.extensions['.css']=()=>{}
-const { ORB_REPLY_MAX_AGE, orbAnimationDelay, stepOrbReplyFade } = require('../components/orb/orb-view') as typeof import('../components/orb/orb-view')
+const { ORB_REPLY_MAX_AGE, collectOrbLifecycleBursts, orbAnimationDelay, stepOrbReplyFade } = require('../components/orb/orb-view') as typeof import('../components/orb/orb-view')
 if(previousCss)require.extensions['.css']=previousCss
 else delete require.extensions['.css']
 
@@ -45,4 +46,90 @@ it('schedules live orb animation by health, visibility, workload, and density', 
 it('does not gate Orb motion on prefers-reduced-motion', () => {
   const src = fs.readFileSync(path.resolve(__dirname, '../components/orb/orb-view.tsx'), 'utf8')
   assert.equal(src.includes('prefers-reduced-motion'), false)
+})
+
+it('detects Lead ignite/complete/fail and sub-agent spawn/settle/fail bursts in Orb without initial-load spam', () => {
+  const mkAgent = (id: string, status: TeamSnapshot['agents'][number]['status'], role: 'lead' | 'worker' = 'worker') => ({
+    id,
+    parentId: role === 'lead' ? null : 'lead',
+    role,
+    name: id,
+    runtime: 'claude' as const,
+    model: 'claude-sonnet',
+    status,
+    task: null,
+    activities: [],
+    requestKind: null,
+    context: null,
+    toolCallCount: 0,
+    hasThread: true,
+    startedAt: 1,
+    updatedAt: 1,
+    completedAt: null,
+  })
+  const team = (sessionId: string, agents: TeamSnapshot['agents']): TeamSnapshot => ({
+    sessionId,
+    title: sessionId,
+    active: true,
+    updatedAt: 1,
+    agents,
+    tasks: [],
+  })
+
+  const pos = new Map([
+    ['t3:existing\0lead', { x: 10, y: -5 }],
+    ['t3:new\0lead', { x: -12, y: 8 }],
+    ['t3:new\0w1', { x: 75, y: 24 }],
+  ])
+
+  // Initial load produces 0 bursts
+  const first = collectOrbLifecycleBursts(null, null, [team('t3:existing', [mkAgent('lead', 'running', 'lead')])], pos, false, 100)
+  assert.deepEqual(first.leadBursts, [])
+  assert.deepEqual(first.workerBursts, [])
+
+  // Brand-new working Lead + brand-new working sub-agent spawn
+  const spawned = collectOrbLifecycleBursts(
+    first.nextLeads,
+    first.nextWorkers,
+    [
+      team('t3:existing', [mkAgent('lead', 'running', 'lead')]),
+      team('t3:new', [mkAgent('lead', 'thinking', 'lead'), mkAgent('w1', 'running', 'worker')]),
+    ],
+    pos,
+    true,
+    200,
+  )
+  assert.deepEqual(spawned.leadBursts.map(b => [b.leadId, b.kind]), [['t3:new\0lead', 'ignite']])
+  assert.deepEqual(spawned.workerBursts.map(b => [b.workerId, b.kind, b.fromX, b.fromY]), [['t3:new\0w1', 'spawn', -12, 8]])
+
+  // Working Lead finishes cleanly + working sub-agent settles, plus another sub-agent fails
+  const withTwoWorkers = collectOrbLifecycleBursts(
+    spawned.nextLeads,
+    spawned.nextWorkers,
+    [
+      team('t3:existing', [mkAgent('lead', 'idle', 'lead')]),
+      team('t3:new', [mkAgent('lead', 'running', 'lead'), mkAgent('w1', 'done', 'worker'), mkAgent('w2', 'running', 'worker')]),
+    ],
+    pos,
+    true,
+    300,
+  )
+  const exDone = withTwoWorkers.leadBursts.find(b => b.leadId === 't3:existing\0lead')!
+  assert.equal(exDone.kind, 'complete')
+  assert.equal(exDone.x, 10)
+  assert.equal(exDone.y, -5)
+  assert.deepEqual(withTwoWorkers.workerBursts.map(b => [b.workerId, b.kind, b.fromX, b.fromY]), [
+    ['t3:new\0w1', 'settle', 75, 24],
+    ['t3:new\0w2', 'spawn', -12, 8],
+  ])
+
+  const failed = collectOrbLifecycleBursts(
+    withTwoWorkers.nextLeads,
+    withTwoWorkers.nextWorkers,
+    [team('t3:new', [mkAgent('lead', 'running', 'lead'), mkAgent('w2', 'failed', 'worker')])],
+    pos,
+    true,
+    400,
+  )
+  assert.deepEqual(failed.workerBursts.map(b => [b.workerId, b.kind]), [['t3:new\0w2', 'fail']])
 })

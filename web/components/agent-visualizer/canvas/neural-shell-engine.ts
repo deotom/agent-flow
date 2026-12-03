@@ -25,6 +25,7 @@ export type {
   OverviewSessionEntry,
   PlacedPill,
   LiveCosmosSystem,
+  LiveDepartingSystem,
   LiveCosmosState,
   LiveTarget,
   LiveCrossTether,

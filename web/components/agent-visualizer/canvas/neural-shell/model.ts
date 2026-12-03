@@ -691,17 +691,69 @@ export function updateNeuralOrbits(state: NeuralRenderState, T: number, live: bo
   }
 }
 
+function makeLeadTransition(kind: LeadTransition['kind'], lead: NeuralNode, T: number): LeadTransition {
+  const brandCol = BRAND_META[lead.brand].primary
+  if (kind === 'ignite') {
+    return {
+      kind,
+      p: 0,
+      color: brandCol,
+      accent: statusColor(lead.status),
+      seed: hash01(`${lead.id}:ig:${Math.floor(T * 10)}`),
+    }
+  }
+  if (kind === 'complete') {
+    return {
+      kind,
+      p: 0,
+      color: NEURAL_PALETTE.call,
+      accent: brandCol,
+      seed: hash01(`${lead.id}:cp:${Math.floor(T * 10)}`),
+    }
+  }
+  return {
+    kind: 'fail',
+    p: 0,
+    color: NEURAL_PALETTE.fail,
+    accent: NEURAL_PALETTE.ask,
+    seed: hash01(`${lead.id}:fl:${Math.floor(T * 10)}`),
+  }
+}
+
 export function detectSettledTransitions(
   prevState: NeuralRenderState | null,
   nextState: NeuralRenderState,
   T: number,
   live: boolean,
   animated: boolean,
+  opts?: { spawnAsNew?: boolean },
 ): void {
-  if (!prevState || prevState.model.sessionId !== nextState.model.sessionId || !animated) {
+  if (!animated) {
     nextState.merges = []
     nextState.emerges = []
     nextState.leadEffects = []
+    return
+  }
+
+  if (!prevState || prevState.model.sessionId !== nextState.model.sessionId) {
+    nextState.merges = []
+    nextState.emerges = []
+    nextState.leadEffects = []
+    if (opts?.spawnAsNew && nextState.model.hasMotion) {
+      nextState.leadEffects.push(makeLeadTransition('ignite', nextState.model.lead, T))
+      nextState.corePulse = Math.max(nextState.corePulse, 0.98)
+      for (const n of nextState.model.live) {
+        if (n.kind === 'lead' || !isMovingStatus(n.status)) continue
+        nextState.emerges.push({
+          id: n.id,
+          node: n,
+          startX: nextState.cx,
+          startY: nextState.cy,
+          color: statusColor(n.status),
+          p: 0,
+        })
+      }
+    }
     return
   }
 
@@ -714,30 +766,12 @@ export function detectSettledTransitions(
     nextState.leadEffects.push(effect)
   }
   if (!prevActive && nextActive) {
-    pushLeadEffect({
-      kind: 'ignite',
-      p: 0,
-      color: BRAND_META[nextLead.brand].primary,
-      accent: statusColor(nextLead.status),
-      seed: hash01(`${nextLead.id}:ig:${Math.floor(T * 10)}`),
-    })
+    pushLeadEffect(makeLeadTransition('ignite', nextLead, T))
     nextState.corePulse = Math.max(nextState.corePulse, 0.95)
   } else if (prevActive && !nextActive && nextLead.status !== 'failed') {
-    pushLeadEffect({
-      kind: 'complete',
-      p: 0,
-      color: NEURAL_PALETTE.call,
-      accent: BRAND_META[nextLead.brand].primary,
-      seed: hash01(`${nextLead.id}:cp:${Math.floor(T * 10)}`),
-    })
+    pushLeadEffect(makeLeadTransition('complete', nextLead, T))
   } else if (prevLead.status !== 'failed' && nextLead.status === 'failed') {
-    pushLeadEffect({
-      kind: 'fail',
-      p: 0,
-      color: NEURAL_PALETTE.fail,
-      accent: NEURAL_PALETTE.ask,
-      seed: hash01(`${nextLead.id}:fl:${Math.floor(T * 10)}`),
-    })
+    pushLeadEffect(makeLeadTransition('fail', nextLead, T))
   }
   const nextShellVerts = nextState.model.shell.verts
   const attachToShell = (m: MergeTransition, node: NeuralNode, vx: number, vy: number, vz: number) => {
@@ -832,6 +866,25 @@ export function detectSettledTransitions(
       color: statusColor(nextNode.status),
       p: 0,
     })
+  }
+
+  // Brand-new sub-agents entering directly into outer orbit launch smoothly from their Lead/Parent
+  for (const nextNode of nextState.model.live) {
+    if (nextNode.kind === 'lead') continue
+    if (prevState.model.byId.has(nextNode.id)) continue
+    if (nextState.emerges.some(em => em.id === nextNode.id)) continue
+    const parent =
+      (nextNode.parentId ? prevState.model.byId.get(nextNode.parentId) ?? nextState.model.byId.get(nextNode.parentId) : undefined)
+      ?? nextState.model.lead
+    nextState.emerges.push({
+      id: nextNode.id,
+      node: nextNode,
+      startX: parent?.x || nextState.cx,
+      startY: parent?.y || nextState.cy,
+      color: statusColor(nextNode.status),
+      p: 0,
+    })
+    nextState.corePulse = Math.max(nextState.corePulse, 0.72)
   }
 }
 

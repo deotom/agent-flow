@@ -1146,12 +1146,13 @@ function renderMerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, T
       }
 
       const [hx0, hy0] = pts[0]
-      blit(ctx, glowS(curCol, dpr), hx0, hy0, 38 * k, 0.52 * sysDim)
-      blit(ctx, pinS(curCol, dpr), hx0, hy0, 18 * k, 0.98 * sysDim)
+      const spriteCol = e < 0.5 ? m.startCol : m.rtCol
+      blit(ctx, glowS(spriteCol, dpr), hx0, hy0, 38 * k, 0.52 * sysDim)
+      blit(ctx, pinS(spriteCol, dpr), hx0, hy0, 18 * k, 0.98 * sysDim)
       for (let s = 1; s <= 5; s++) {
         const [sx, sy] = qxy(clamp(e - 0.035 * s, 0, 1))
         const jitter = (hash01(`${m.id}${s}${Math.floor(T * 10)}`) - 0.5) * 6 * k
-        blit(ctx, pinS(curCol, dpr), sx + nx * jitter, sy + ny * jitter, (8 - s) * k, 0.55 * (1 - s / 6) * sysDim)
+        blit(ctx, pinS(spriteCol, dpr), sx + nx * jitter, sy + ny * jitter, (8 - s) * k, 0.55 * (1 - s / 6) * sysDim)
       }
     }
 
@@ -1226,6 +1227,16 @@ function renderEmerges(ctx: CanvasRenderingContext2D, state: NeuralRenderState, 
     ctx.lineTo(em.node.x, em.node.y)
     ctx.stroke()
     blit(ctx, glowS(em.color, dpr), em.node.x, em.node.y, 44 * k, (1 - p * 0.5) * 0.5 * sysDim)
+    blit(ctx, pinS(em.color, dpr), em.node.x, em.node.y, (13 - p * 4) * k, (1 - p * 0.45) * 0.92 * sysDim)
+    if (p >= 0.52) {
+      const aq = clamp((p - 0.52) / 0.48, 0, 1)
+      ctx.strokeStyle = em.color
+      ctx.lineWidth = 1.05
+      ctx.globalAlpha = 0.68 * (1 - aq) * sysDim
+      ctx.beginPath()
+      ctx.arc(em.node.x, em.node.y, em.node.r * em.node.orbitScale + (2 + aq * 16) * k, 0, TAU)
+      ctx.stroke()
+    }
   }
 }
 
