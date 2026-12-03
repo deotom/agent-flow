@@ -356,6 +356,7 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   assert.equal(orb.options.webPreferences.contextIsolation, true)
   assert.equal(orb.options.webPreferences.nodeIntegration, false)
   assert.equal(orb.options.webPreferences.sandbox, true)
+  assert.equal(orb.options.webPreferences.backgroundThrottling, false)
   assert.equal(orb.pin, true)
   assert.equal(orb.level, 'floating')
   assert.equal(orb.ignoreMouse, true)

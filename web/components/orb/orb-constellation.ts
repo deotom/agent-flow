@@ -24,7 +24,7 @@ import {
   type NeuralStatus,
 } from '../agent-visualizer/canvas/neural-shell/types'
 import { blit, darkNebulaS, fitText, glowS, measure, pinS, rayS, roundRectPath } from '../agent-visualizer/canvas/neural-shell/sprites'
-import { drawBrandLeadMark, drawBrandNodeGlyph, drawLeadBurst, drawPinLockReticle } from '../agent-visualizer/canvas/neural-shell/renderer'
+import { drawBrandLeadMark, drawBrandNodeGlyph, drawLatticeShard, drawLeadBurst, drawPinLockReticle } from '../agent-visualizer/canvas/neural-shell/renderer'
 
 export interface OrbLeadBurst {
   leadId: string
@@ -1371,6 +1371,23 @@ function drawOrbCrossEdges(
       ctx.beginPath()
       ctx.arc(ox, oy, 1.3, 0, TAU)
       ctx.fill()
+
+      const cdx = caller.x - ox, cdy = caller.y - oy, cDist = Math.hypot(cdx, cdy) || 1
+      const cnx = -cdy / cDist, cny = cdx / cDist
+      const shardMidCol = mixHex(originCol, col, 0.48)
+      for (let s = 0; s < 2; s++) {
+        const ph = live ? ((T * 0.3 + s * 0.5 + i * 0.23) % 1 + 1) % 1 : 0.24 + s * 0.45
+        const w = 1 - ph
+        const side = s === 0 ? 1 : -1
+        const bow = clamp(cDist * 0.2, 8, 16) * side
+        const smx = (ox + caller.x) * 0.5 + cnx * bow
+        const smy = (oy + caller.y) * 0.5 + cny * bow
+        const sx = w * w * ox + 2 * w * ph * smx + ph * ph * caller.x
+        const sy = w * w * oy + 2 * w * ph * smy + ph * ph * caller.y
+        const a = Math.sin(ph * Math.PI) * 0.72 * dm
+        if (a <= 0.02) continue
+        drawLatticeShard(ctx, sx, sy, 2.6, s * 2.1 + (live ? T * side : 0.4), ph < 0.5 ? originCol : shardMidCol, a, dpr, s === 0)
+      }
     }
 
     const dx = target.x - caller.x, dy = target.y - caller.y

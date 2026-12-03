@@ -415,7 +415,7 @@ function toggleOrb() {
   const orb = orbWin = new BrowserWindow({
     ...position, width: orbSize().width, height: orbSize().height, resizable: false, maximizable: false, minimizable: false,
     skipTaskbar: true, hasShadow: false, transparent: true, backgroundColor: '#00000000', frame: false, focusable: true,
-    webPreferences: { preload: path.join(__dirname, 'orb-preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: { preload: path.join(__dirname, 'orb-preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   })
   orb.setIgnoreMouseEvents(true, { forward: true })
   trackInput(orb)

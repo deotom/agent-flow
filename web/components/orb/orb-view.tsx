@@ -80,6 +80,23 @@ export function stepOrbReplyFade(
   }
 }
 
+/**
+ * Next animation delay for the floating 3D Orb, or null when offline/stale/hidden.
+ * Like Office and Neural Shell Graph, Orb motion does not let the OS reduced-motion flag
+ * (e.g. Windows "Animation effects: Off") freeze the live 3D sphere.
+ */
+export function orbAnimationDelay(
+  health: 'ok' | 'stale' | 'offline',
+  hidden: boolean,
+  hasWorking: boolean,
+  hasBursts: boolean,
+  pointCount: number,
+): number | null {
+  if (health !== 'ok' || hidden) return null
+  const dense = pointCount > 250
+  return hasWorking || hasBursts ? (dense ? 45 : 33) : (dense ? 90 : 66)
+}
+
 const CAPTION_TOP = 113
 const CAPTION_HEIGHT = 36
 const CAPTION_WIDTH = 206
@@ -218,13 +235,12 @@ export function OrbView() {
   useEffect(() => {
     const nextStates = new Map<string, TeamAgentStatus>()
     const now = performance.now()
-    const reduce = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
     for (const snap of teams) {
       const lead = snap.agents.find(a => a.role === 'lead') ?? snap.agents.find(a => !a.parentId) ?? snap.agents[0]
       if (!lead) continue
       const scopedLeadId = `${snap.sessionId}\0${lead.id}`
       nextStates.set(scopedLeadId, lead.status)
-      if (!prevLeadStateRef.current || reduce) continue
+      if (!prevLeadStateRef.current) continue
       const prevStatus = prevLeadStateRef.current.get(scopedLeadId)
       if (!prevStatus || prevStatus === lead.status) continue
       const brandCol = BRAND_META[resolveBrand(lead.runtime, lead.model)].primary
@@ -278,7 +294,6 @@ export function OrbView() {
 
     let dpr = 0, timer = 0, stopped = false, replyAlpha = 0, replyKey = ''
     let dprMedia: MediaQueryList | null = null
-    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')
     const startMs = performance.now()
 
     function render() {
@@ -310,7 +325,7 @@ export function OrbView() {
         ctx.fillStyle = '#e6d8bd'; ctx.font = '600 13px Segoe UI, system-ui, sans-serif'
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, 0, 0)
       } else {
-        const animate = health === 'ok' && !document.hidden && !reducedMotion?.matches
+        const animate = health === 'ok' && !document.hidden
         const color = orbAccent(current)
         if (!animate) {
           tiltRef.current.x = 0
@@ -368,10 +383,7 @@ export function OrbView() {
         }
         ctx.globalAlpha = 1
         if (health !== 'ok') drawHealthTag(ctx, health)
-        if (animate) {
-          const dense = graph.points.length > 250
-          animDelayMs = graph.hasWorking || activeBursts.length > 0 ? (dense ? 45 : 33) : (dense ? 90 : 66)
-        }
+        animDelayMs = orbAnimationDelay(health, document.hidden, graph.hasWorking, activeBursts.length > 0, graph.points.length)
       }
       const nextDelayMs = animDelayMs !== null && replyDelayMs !== null
         ? Math.min(animDelayMs, replyDelayMs)
@@ -392,7 +404,6 @@ export function OrbView() {
     }
     scheduleRenderRef.current = scheduleRender
     observeDpr()
-    reducedMotion?.addEventListener?.('change', scheduleRender)
     window.addEventListener('resize', scheduleRender)
     document.addEventListener('visibilitychange', scheduleRender)
     render()
@@ -403,7 +414,6 @@ export function OrbView() {
       window.removeEventListener('resize', scheduleRender)
       document.removeEventListener('visibilitychange', scheduleRender)
       dprMedia?.removeEventListener?.('change', onDprChange)
-      reducedMotion?.removeEventListener?.('change', scheduleRender)
     }
   }, [])
   useEffect(() => { scheduleRenderRef.current?.() }, [overview, scene, feed.health, reply, scale])

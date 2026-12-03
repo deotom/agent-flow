@@ -26,6 +26,85 @@ import {
   type PlacedPill,
 } from './types'
 
+const GHOST_VERT_COUNT = 28
+const GHOST_GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
+const GHOST_SHELL_VERTS = Array.from({ length: GHOST_VERT_COUNT }, (_, i) => {
+  const y = 1 - ((i + 0.5) / GHOST_VERT_COUNT) * 2
+  const r = Math.sqrt(Math.max(0, 1 - y * y))
+  const theta = i * GHOST_GOLDEN_ANGLE
+  return {
+    ux: Math.cos(theta) * r,
+    uy: y,
+    uz: Math.sin(theta) * r,
+    ph: hash01(`ghost-${i}`) * TAU,
+  }
+})
+const GHOST_SHELL_EDGES: [number, number][] = (() => {
+  const seen = new Set<string>()
+  const edges: [number, number][] = []
+  for (let i = 0; i < GHOST_SHELL_VERTS.length; i++) {
+    const a = GHOST_SHELL_VERTS[i]
+    const cand: { j: number; d2: number }[] = []
+    for (let j = 0; j < GHOST_SHELL_VERTS.length; j++) {
+      if (i === j) continue
+      const b = GHOST_SHELL_VERTS[j]
+      const dx = a.ux - b.ux, dy = a.uy - b.uy, dz = a.uz - b.uz
+      const d2 = dx * dx + dy * dy + dz * dz
+      if (d2 <= 0.72) cand.push({ j, d2 })
+    }
+    cand.sort((u, v) => u.d2 - v.d2)
+    for (let m = 0; m < Math.min(3, cand.length); m++) {
+      const j = cand[m].j
+      const key = i < j ? `${i}-${j}` : `${j}-${i}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      edges.push([i, j])
+    }
+  }
+  return edges
+})()
+const GHOST_PX = new Float64Array(GHOST_VERT_COUNT)
+const GHOST_PY = new Float64Array(GHOST_VERT_COUNT)
+const GHOST_PZ = new Float64Array(GHOST_VERT_COUNT)
+const GHOST_W = new Float64Array(GHOST_VERT_COUNT)
+
+export function drawLatticeShard(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  rot: number,
+  color: string,
+  alpha: number,
+  dpr: number,
+  closedTri = true,
+): void {
+  const x0 = x + Math.cos(rot) * size
+  const y0 = y + Math.sin(rot) * size
+  const x1 = x + Math.cos(rot + 2.15) * (size * 0.88)
+  const y1 = y + Math.sin(rot + 2.15) * (size * 0.88)
+  const x2 = x + Math.cos(rot + 4.35) * (size * 0.78)
+  const y2 = y + Math.sin(rot + 4.35) * (size * 0.78)
+
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.lineCap = 'round'
+  ctx.strokeStyle = mixHex(color, '#ffffff', 0.25)
+  ctx.lineWidth = 0.75
+  ctx.globalAlpha = clamp(alpha * 0.72, 0, 1)
+  ctx.beginPath()
+  ctx.moveTo(x0, y0)
+  ctx.lineTo(x1, y1)
+  ctx.lineTo(x2, y2)
+  if (closedTri) ctx.closePath()
+  ctx.stroke()
+
+  const glintSz = size * 1.45
+  const glintAlpha = clamp(alpha * 0.88, 0, 1)
+  blit(ctx, pinS(color, dpr), x0, y0, glintSz, glintAlpha)
+  blit(ctx, pinS(color, dpr), x1, y1, glintSz * 0.85, glintAlpha * 0.85)
+  if (closedTri) blit(ctx, pinS(color, dpr), x2, y2, glintSz * 0.75, glintAlpha * 0.75)
+}
+
 export function projectShell(state: NeuralRenderState, T: number, live: boolean): void {
   const { cx, cy, model: { shell }, viewTiltX, viewTiltY } = state
   const ry = -(live ? T * 0.32 : STILL_T * 0.08) + viewTiltY
@@ -680,19 +759,35 @@ function renderShellHalf(
     }
   }
 
-  if (!isBack && live && pull) {
+  if (!isBack && pull) {
     const nx = -pull.uy
     const ny = pull.ux
-    const startR = shell.r * 0.78
-    const endR = shell.r * (1.12 + 0.36 * pull.strength)
+    const startR = shell.r * 0.84
+    const endR = shell.r * (1.28 + 0.36 * pull.strength) + 14 * k
     const sparkDim = Math.max(0.75, sysDim)
-    for (let i = 0; i < 5; i++) {
-      const ph = ((T * 0.85 + i * 0.2) % 1 + 1) % 1
+    const shardMidCol = mixHex(brandPrimary, pullAccent, 0.45)
+    for (let i = 0; i < 4; i++) {
+      const ph = live ? ((T * (0.42 + (i % 2) * 0.08) + i * 0.25) % 1 + 1) % 1 : 0.2 + i * 0.2
       const dist = startR + (endR - startR) * ph
-      const lat = (i % 2 === 0 ? 1 : -1) * (0.08 + (i % 3) * 0.08) * shell.r * (1 - ph)
+      const lat0 = (i % 2 === 0 ? 1 : -1) * (0.14 + (i % 3) * 0.08) * shell.r
+      const lat = lat0 * (1 - ph * 0.82)
       const sx = cx + pull.ux * dist + nx * lat
       const sy = cy + pull.uy * dist + ny * lat
-      blit(ctx, pinS(i % 2 === 0 ? pullAccent : brandPrimary, dpr), sx, sy, 8.5 * k, clamp((1 - ph * 0.45) * 0.78 * sparkDim, 0, 1))
+      const rot = i * 1.7 + (live ? T * (1.1 + i * 0.32) * (i % 2 ? 1 : -1) : 0)
+      const col = ph < 0.45 ? brandPrimary : shardMidCol
+      const a = Math.sin(ph * Math.PI) * 0.85 * sparkDim
+      if (a <= 0.02) continue
+      drawLatticeShard(ctx, sx, sy, (3.2 + (i % 2) * 0.8) * k, rot, col, a, dpr, i % 2 === 0)
+    }
+    if (live) {
+      for (let i = 0; i < 2; i++) {
+        const ph = ((T * 0.88 + i * 0.5 + 0.15) % 1 + 1) % 1
+        const dist = shell.r * 0.8 + (endR - shell.r * 0.8) * ph
+        const lat = (i % 2 === 0 ? 1 : -1) * 0.08 * shell.r * (1 - ph)
+        const sx = cx + pull.ux * dist + nx * lat
+        const sy = cy + pull.uy * dist + ny * lat
+        blit(ctx, pinS(i === 0 ? pullAccent : brandPrimary, dpr), sx, sy, 8.2 * k, clamp((1 - ph * 0.45) * 0.72 * sparkDim, 0, 1))
+      }
     }
   }
 }
@@ -708,7 +803,7 @@ function renderSiphonAccretion(
 ): void {
   const siphon = state.siphonIn
   if (!siphon || siphon.strength <= 0) return
-  const { cx, cy, k, model: { shell } } = state
+  const { cx, cy, k, model: { shell }, viewTiltX, viewTiltY } = state
   const { strength, accent } = siphon
 
   ctx.save()
@@ -717,10 +812,96 @@ function renderSiphonAccretion(
   const pulseSz = (70 + (live ? Math.sin(T * 2.2) * 6 : 0)) * k
   blit(ctx, glowS(NEURAL_PALETTE.call, dpr), cx, cy, pulseSz, clamp(0.36 * strength * sysDim, 0, 1))
 
+  if (siphon.ux !== undefined && siphon.uy !== undefined) {
+    const maturityFade = clamp(1 - state.model.dust.length / 32, 0.28, 1)
+    const ghostAlpha = strength * sysDim * maturityFade
+    const ghostR = Math.max(30 * k, shell.r * 1.04)
+    const ry = -(live ? T * 0.24 : STILL_T * 0.08) + viewTiltY
+    const rx = 0.28 + (live ? Math.sin(T * 0.36) * 0.18 : 0) + viewTiltX
+    const rz = -0.14
+    const cyR = Math.cos(ry), syR = Math.sin(ry)
+    const cxR = Math.cos(rx), sxR = Math.sin(rx)
+    const czR = Math.cos(rz), szR = Math.sin(rz)
+
+    for (let i = 0; i < GHOST_VERT_COUNT; i++) {
+      const v = GHOST_SHELL_VERTS[i]
+      const wave = live ? 1 + Math.sin(T * 1.9 + v.ph * 2.0) * 0.045 : 1
+      const vx = v.ux * ghostR * wave
+      const vy = v.uy * ghostR * wave
+      const vz = v.uz * ghostR * wave
+      const x1 = vx * cyR + vz * syR
+      const z1 = -vx * syR + vz * cyR
+      const y2 = vy * cxR - z1 * sxR
+      const z2 = vy * sxR + z1 * cxR
+      const x3 = x1 * czR - y2 * szR
+      const y3 = x1 * szR + y2 * czR
+      const normZ = z2 / Math.max(1, ghostR)
+      const persp = 1 / (1 - clamp(normZ, -1.2, 1.2) * 0.24)
+      let px = cx + x3 * persp
+      let py = cy + y3 * persp
+      const align = ((px - cx) * siphon.ux + (py - cy) * siphon.uy) / ghostR
+      if (align > 0.2) {
+        const cup = Math.pow(clamp(align, 0, 1.3), 2) * ghostR * 0.1
+        px += siphon.ux * cup
+        py += siphon.uy * cup
+      }
+      GHOST_PX[i] = px
+      GHOST_PY[i] = py
+      GHOST_PZ[i] = normZ
+      GHOST_W[i] = align > -0.1 ? Math.pow(clamp((align + 0.1) / 0.85, 0, 1), 1.35) : 0
+    }
+
+    ctx.lineCap = 'round'
+    for (const [ai, bi] of GHOST_SHELL_EDGES) {
+      const ew = Math.min(GHOST_W[ai], GHOST_W[bi])
+      if (ew <= 0.05) continue
+      const depthFade = 0.52 + clamp(((GHOST_PZ[ai] + GHOST_PZ[bi]) * 0.5 + 1) * 0.5, 0, 1) * 0.48
+      ctx.strokeStyle = mixHex(accent, NEURAL_PALETTE.call, 0.24 + 0.28 * (1 - ew))
+      if (ew < 0.45) {
+        ctx.setLineDash([2.5, 3])
+        ctx.lineWidth = 0.65 * k
+        ctx.globalAlpha = clamp(ew * 0.56 * depthFade * ghostAlpha, 0, 1)
+      } else {
+        ctx.setLineDash([])
+        ctx.lineWidth = 0.8 * k
+        ctx.globalAlpha = clamp(ew * 0.48 * depthFade * ghostAlpha, 0, 1)
+      }
+      ctx.beginPath()
+      ctx.moveTo(GHOST_PX[ai], GHOST_PY[ai])
+      ctx.lineTo(GHOST_PX[bi], GHOST_PY[bi])
+      ctx.stroke()
+    }
+    ctx.setLineDash([])
+
+    const ghostInnerCol = mixHex(accent, NEURAL_PALETTE.call, 0.28)
+    const ghostFrontierCol = mixHex(accent, NEURAL_PALETTE.call, 0.58)
+    const ghostRingCol = mixHex(accent, '#ffffff', 0.42)
+    for (let i = 0; i < GHOST_VERT_COUNT; i++) {
+      const w = GHOST_W[i]
+      if (w <= 0.12) continue
+      const px = GHOST_PX[i], py = GHOST_PY[i], depth = clamp((GHOST_PZ[i] + 1) * 0.5, 0, 1)
+      const vCol = w >= 0.45 ? ghostInnerCol : ghostFrontierCol
+      blit(ctx, pinS(vCol, dpr), px, py, (5.4 + depth * 2.8) * k, clamp(w * 0.48 * ghostAlpha, 0, 1))
+      ctx.strokeStyle = ghostRingCol
+      ctx.lineWidth = 0.65 * k
+      ctx.globalAlpha = clamp(w * 0.62 * ghostAlpha, 0, 1)
+      ctx.beginPath()
+      ctx.arc(px, py, (1.35 + depth * 0.55) * k, 0, TAU)
+      ctx.stroke()
+
+      if (live && w > 0.16 && w < 0.58) {
+        const flash = Math.pow(Math.max(0, Math.sin(T * 2.5 + i * 1.9)), 6)
+        if (flash > 0.12) {
+          blit(ctx, pinS(NEURAL_PALETTE.call, dpr), px, py, (8.5 + flash * 3) * k, clamp(flash * 0.85 * ghostAlpha, 0, 1))
+        }
+      }
+    }
+  }
+
   const rings = [
-    [Math.max(22 * k, shell.r * 0.85), 0.36, 0.46, 0.72, NEURAL_PALETTE.call, 0.42],
-    [Math.max(28 * k, shell.r * 1.06), -0.44, 0.56, -0.94, accent, 0.34],
-    [Math.max(34 * k, shell.r * 1.24), 0.92, 0.42, 0.58, NEURAL_PALETTE.run, 0.24],
+    [Math.max(22 * k, shell.r * 0.85), 0.36, 0.46, 0.72, NEURAL_PALETTE.call, 0.36],
+    [Math.max(28 * k, shell.r * 1.06), -0.44, 0.56, -0.94, accent, 0.28],
+    [Math.max(34 * k, shell.r * 1.24), 0.92, 0.42, 0.58, NEURAL_PALETTE.run, 0.2],
   ] as const
   for (const [r, tilt0, sq, spin, col, alpha] of rings) {
     ctx.save()

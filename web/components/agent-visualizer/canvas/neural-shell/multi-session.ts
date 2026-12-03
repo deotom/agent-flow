@@ -8,7 +8,7 @@ import {
   stepNeuralSimulation,
   updateNeuralOrbits,
 } from './model'
-import { computeVisibleLabels, drawBrandLeadMark, drawBrandNodeGlyph, drawPinLockReticle, drawPlacedPills, hitNeuralNode, renderNeuralFrame } from './renderer'
+import { computeVisibleLabels, drawBrandLeadMark, drawBrandNodeGlyph, drawLatticeShard, drawPinLockReticle, drawPlacedPills, hitNeuralNode, renderNeuralFrame } from './renderer'
 import { blit, fitText, glowS, measure, paintNeuralBackdrop, pinS, rayS, roundRectPath } from './sprites'
 import {
   BRAND_META,
@@ -18,6 +18,7 @@ import {
   STILL_T,
   TAU,
   clamp,
+  easeIO,
   isAskStatus,
   isMovingStatus,
   mixHex,
@@ -754,6 +755,31 @@ function drawCrossTethers(
       ctx.beginPath()
       ctx.arc(ox, oy, 1.6, 0, TAU)
       ctx.fill()
+
+      // Subtle drifting lattice shards carried outward from the Origin shell apex into the New Lead's ghost shell
+      const cdx = caller.x - ox, cdy = caller.y - oy, cDist = Math.hypot(cdx, cdy) || 1
+      const cux = cdx / cDist, cuy = cdy / cDist
+      const cnx = -cuy, cny = cux
+      const rxRim = cDist > 34 ? caller.x - cux * 26 : caller.x
+      const ryRim = cDist > 34 ? caller.y - cuy * 26 : caller.y
+      const shardCount = rich ? 4 : 2
+      const shardMidCol = mixHex(originCol, NEURAL_PALETTE.call, 0.48)
+      for (let s = 0; s < shardCount; s++) {
+        const ph = live ? ((T * (0.28 + (s % 2) * 0.05) + s / shardCount + i * 0.17) % 1 + 1) % 1 : (0.18 + s * 0.22) % 1
+        const u = easeIO(ph)
+        const w = 1 - u
+        const side = s % 2 === 0 ? 1 : -1
+        const bow = clamp(cDist * 0.22, 18, 42) * side
+        const smx = (ox + rxRim) * 0.5 + cnx * bow
+        const smy = (oy + ryRim) * 0.5 + cny * bow
+        const sx = w * w * ox + 2 * w * u * smx + u * u * rxRim
+        const sy = w * w * oy + 2 * w * u * smy + u * u * ryRim
+        const rot = s * 1.9 + (live ? T * (0.9 + (s % 2) * 0.45) * side : 0.4)
+        const col = ph < 0.4 ? originCol : ph < 0.78 ? shardMidCol : NEURAL_PALETTE.call
+        const a = Math.sin(ph * Math.PI) * 0.78
+        if (a <= 0.02) continue
+        drawLatticeShard(ctx, sx, sy, 3.4 + (s % 2) * 1.1, rot, col, a, dpr, s % 2 === 0)
+      }
     }
 
     if (t.pinned) {
@@ -874,6 +900,25 @@ function drawCrossTethers(
         const bx = w * w * x0 + 2 * w * ph * mx + ph * ph * x1
         const by = w * w * y0 + 2 * w * ph * my + ph * ph * y1
         blit(ctx, pinS(b % 2 === 0 ? primary : originCol, dpr), bx, by, 12.5, 0.92)
+      }
+      if (t.originX !== undefined) {
+        const lShards = rich ? 3 : 2
+        const lMidCol = mixHex(originCol, primary, 0.48)
+        for (let s = 0; s < lShards; s++) {
+          const ph = live ? ((T * (0.28 + (s % 2) * 0.06) + s / lShards + i * 0.21) % 1 + 1) % 1 : (0.2 + s * 0.28) % 1
+          const u = easeIO(ph)
+          const w = 1 - u
+          const side = s % 2 === 0 ? 1 : -1
+          const bow = clamp(sLen * 0.24, 14, 38) * side
+          const smx = (x0 + x1) * 0.5 + snx * bow
+          const smy = (y0 + y1) * 0.5 + sny * bow
+          const sx = w * w * x0 + 2 * w * u * smx + u * u * x1
+          const sy = w * w * y0 + 2 * w * u * smy + u * u * y1
+          const a = Math.sin(ph * Math.PI) * 0.72
+          if (a <= 0.02) continue
+          const col = ph < 0.45 ? originCol : ph < 0.8 ? lMidCol : primary
+          drawLatticeShard(ctx, sx, sy, 3.2 + (s % 2), s * 2.1 + (live ? T * side : 0), col, a, dpr, s % 2 === 0)
+        }
       }
     }
 

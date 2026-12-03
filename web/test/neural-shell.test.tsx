@@ -1090,6 +1090,16 @@ describe('NeuralShellGraph SSR & CSS guards', () => {
       assert.equal(revRec.gradients, 0)
       assert.equal(revRec.maxShadowBlur, 0)
 
+      // Partial ghost shell & peeling shards never inflate real model.shell.verts, preserve hit-test, and support full/low/still with 0 gradients
+      const newShellBefore = rNew.state.model.shell.verts.length
+      for (const mode of ['full', 'low', 'still'] as const) {
+        renderLiveCosmosFrame(revCtx, revCosmos, 3.2, mode, null, null, 2)
+      }
+      assert.equal(rNew.state.model.shell.verts.length, newShellBefore, 'ghost shell must not mutate real done vertices in model.shell.verts')
+      assert.deepEqual(hitLiveCosmos(revCosmos, rSliceG.x, rSliceG.y, revPills), { sessionId: 't3:siphon-owner', nodeId: 'slice-g' })
+      assert.equal(revRec.gradients, 0)
+      assert.equal(revRec.maxShadowBlur, 0)
+
       // Two active sub-agents must occupy separated non-overlapping 3D rings, and 1-worker teams must span wide orbital angles
       const twoSnap = makeTeam(
         [
