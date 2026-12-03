@@ -298,6 +298,8 @@ export interface NeuralRenderState {
   merges: MergeTransition[]
   emerges: EmergeTransition[]
   leadEffects: LeadTransition[]
+  tidalPull?: { ux: number; uy: number; strength: number; accent?: string } | null
+  siphonIn?: { strength: number; accent: string; ux?: number; uy?: number } | null
 }
 
 export interface OverviewSessionEntry {
@@ -373,6 +375,7 @@ export interface LiveCrossTether {
   toSysCy?: number
   originX?: number
   originY?: number
+  originColor?: string
   pinX?: number
   pinY?: number
   pinned?: boolean

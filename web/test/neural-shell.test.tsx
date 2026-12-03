@@ -975,6 +975,121 @@ describe('NeuralShellGraph SSR & CSS guards', () => {
       assert.ok(pulledDistFromOwner > ownerSys.state.model.shell.r + 20, 'borrowed worker must be pulled clear outside owner Lead shell')
       assert.deepEqual(hitLiveCosmos(cosmos, sliceG.x, sliceG.y, livePills), { sessionId: 't3:owner', nodeId: 'slice-g' })
 
+      // Dormant Origin Dim + Tidal Shell Pull + Energized New Lead Siphon when borrowed sub-agent is actively working
+      const siphonRec: CanvasRecorder = { gradients: 0, maxShadowBlur: 0, texts: [], draws: 0 }
+      const siphonCtx = createMockCanvasContext(siphonRec)
+      const siphonSettled = Array.from({ length: 18 }, (_, i) =>
+        makeAgent(`o-d${i}`, { parentId: 'owner-lead', status: 'done', runtime: i % 2 === 0 ? 'claude' : 'codex' }),
+      )
+      const siphonLink = {
+        fromSessionId: 't3:siphon-new',
+        fromAgentId: 'new-lead',
+        toSessionId: 't3:siphon-owner',
+        toAgentId: 'slice-g',
+        kind: 'send' as const,
+        updatedAt: 199,
+      }
+      const siphonOwnerSnap: TeamSnapshot = {
+        ...makeTeam(
+          [
+            makeLead({ id: 'owner-lead', status: 'idle' }),
+            ...siphonSettled,
+            makeAgent('slice-g', { parentId: 'owner-lead', name: 'Slice G', status: 'running' }),
+          ],
+          [
+            ...siphonSettled.map(a => makeTask(a.id, { parentId: 'owner-lead', delivery: 'received' })),
+            makeTask('slice-g', { parentId: 'owner-lead', status: 'working', delivery: 'none' }),
+          ],
+          't3:siphon-owner',
+          'รับช่วงงาน Handoff ในฐานะ Lead',
+        ),
+        project: 'quick-vendor',
+        crossLinks: [siphonLink],
+      }
+      const siphonNewSnap: TeamSnapshot = {
+        ...makeTeam(
+          [makeLead({ id: 'new-lead', name: 'New Handoff', status: 'idle' }), makeAgent('n-d1', { parentId: 'new-lead', status: 'done' })],
+          [makeTask('n-d1', { parentId: 'new-lead', delivery: 'received' })],
+          't3:siphon-new',
+          'Continue Lead Handoff Progress',
+        ),
+        project: 'quick-vendor',
+        crossLinks: [siphonLink],
+      }
+      const siphonCosmos = buildLiveCosmos(
+        [
+          { id: 't3:siphon-owner', label: 'Owner', status: 'completed', startTime: 1, lastActivityTime: 50 },
+          { id: 't3:siphon-new', label: 'New', status: 'active', startTime: 2, lastActivityTime: 199 },
+        ],
+        { 't3:siphon-owner': siphonOwnerSnap, 't3:siphon-new': siphonNewSnap },
+        { width: 380, height: 800 },
+        new Map(),
+        2.0,
+        true,
+      )
+      assert.equal(siphonCosmos.systems.length, 2)
+      renderLiveCosmosFrame(siphonCtx, siphonCosmos, 2.0, 'full', null, null, 2)
+      const sOwner = siphonCosmos.systems.find(s => s.sessionId === 't3:siphon-owner')!
+      const sNew = siphonCosmos.systems.find(s => s.sessionId === 't3:siphon-new')!
+      assert.ok(sOwner.state.tidalPull && sOwner.state.tidalPull.strength > 0.5, 'dormant lending Origin shell must receive tidalPull')
+      assert.ok(sNew.state.siphonIn && sNew.state.siphonIn.strength > 0.7, 'borrowing New Lead must receive energized siphonIn swarm')
+      const pull = sOwner.state.tidalPull!
+      let alignedMax = 0
+      let oppositeMax = 0
+      for (const v of sOwner.state.model.shell.verts) {
+        const vx = v.x - sOwner.state.cx
+        const vy = v.y - sOwner.state.cy
+        const distFromCenter = Math.hypot(vx, vy)
+        const along = (vx * pull.ux + vy * pull.uy) / Math.max(1, sOwner.state.model.shell.r)
+        if (along > 0.75 && distFromCenter > alignedMax) alignedMax = distFromCenter
+        if (along < -0.55 && distFromCenter > oppositeMax) oppositeMax = distFromCenter
+      }
+      assert.ok(alignedMax > oppositeMax * 1.12, `tidal pull must stretch shell vertices facing New Lead (alignedMax=${alignedMax}, oppositeMax=${oppositeMax})`)
+      assert.ok(siphonRec.texts.some(t => t.includes('1 shared')), 'dormant Origin subtitle must say shared rather than working')
+      assert.equal(siphonRec.texts.some(t => !t.includes('⇄') && t.includes('1 working')), false, 'dormant Origin must not claim active 1 working')
+      assert.ok(siphonRec.texts.some(t => t.includes('⇄ 1 working')), 'borrowing New Lead subtitle must highlight ⇄ 1 working')
+      assert.equal(siphonRec.gradients, 0)
+      assert.equal(siphonRec.maxShadowBlur, 0)
+
+      // Bidirectional reversed cross-link direction (borrowed sub-agent sends back to borrowing New Lead)
+      const revRec: CanvasRecorder = { gradients: 0, maxShadowBlur: 0, texts: [], draws: 0 }
+      const revCtx = createMockCanvasContext(revRec)
+      const revLink = {
+        fromSessionId: 't3:siphon-owner',
+        fromAgentId: 'slice-g',
+        toSessionId: 't3:siphon-new',
+        toAgentId: 'new-lead',
+        kind: 'send' as const,
+        updatedAt: 210,
+      }
+      const revOwnerSnap: TeamSnapshot = { ...siphonOwnerSnap, crossLinks: [revLink] }
+      const revNewSnap: TeamSnapshot = { ...siphonNewSnap, crossLinks: [revLink] }
+      const revCosmos = buildLiveCosmos(
+        [
+          { id: 't3:siphon-owner', label: 'Owner', status: 'completed', startTime: 1, lastActivityTime: 50 },
+          { id: 't3:siphon-new', label: 'New', status: 'active', startTime: 2, lastActivityTime: 210 },
+        ],
+        { 't3:siphon-owner': revOwnerSnap, 't3:siphon-new': revNewSnap },
+        { width: 380, height: 800 },
+        new Map(),
+        2.0,
+        true,
+      )
+      assert.equal(revCosmos.systems.length, 2)
+      const revPills = renderLiveCosmosFrame(revCtx, revCosmos, 2.0, 'full', null, null, 2)
+      const rOwner = revCosmos.systems.find(s => s.sessionId === 't3:siphon-owner')!
+      const rNew = revCosmos.systems.find(s => s.sessionId === 't3:siphon-new')!
+      const rSliceG = rOwner.state.model.byId.get('slice-g')!
+      assert.ok(rOwner.state.tidalPull && rOwner.state.tidalPull.strength > 0.5, 'reversed crossLink must still apply tidalPull to Origin shell')
+      assert.ok(rNew.state.siphonIn && rNew.state.siphonIn.strength > 0.7, 'reversed crossLink must still energize borrowing New Lead')
+      assert.ok(Math.hypot(rSliceG.x - rOwner.state.cx, rSliceG.y - rOwner.state.cy) > rOwner.state.model.shell.r + 20, 'reversed crossLink must pull shared worker clear outside Origin shell')
+      assert.deepEqual(hitLiveCosmos(revCosmos, rSliceG.x, rSliceG.y, revPills), { sessionId: 't3:siphon-owner', nodeId: 'slice-g' })
+      assert.ok(revRec.texts.some(t => t.includes('1 shared')), 'reversed crossLink must label dormant Origin as shared')
+      assert.equal(revRec.texts.some(t => !t.includes('⇄') && t.includes('1 working')), false)
+      assert.ok(revRec.texts.some(t => t.includes('⇄ 1 working')), 'reversed crossLink must promote borrowing New Lead to ⇄ 1 working')
+      assert.equal(revRec.gradients, 0)
+      assert.equal(revRec.maxShadowBlur, 0)
+
       // Two active sub-agents must occupy separated non-overlapping 3D rings, and 1-worker teams must span wide orbital angles
       const twoSnap = makeTeam(
         [

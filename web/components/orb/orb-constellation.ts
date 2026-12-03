@@ -89,8 +89,10 @@ export interface OrbPoint {
   orbitScale: number
   // Pinned pulled-out sub-agent state
   pinnedBy?: OrbPoint | null
+  pinnedOriginLead?: OrbPoint | null
   pinnedFromOriginX?: number
   pinnedFromOriginY?: number
+  siphonRole?: 'dormant-origin' | 'active-caller' | null
   tw: number
   neuralNode: NeuralNode
 }
@@ -661,10 +663,36 @@ export function layoutOrbConstellation(
   // Pin borrowed sub-agents pulled out toward the borrowing New Lead without moving or orbiting Leads.
   const leadBySession = new Map<string, OrbPoint>()
   for (const c of core) leadBySession.set(c.agent.sessionId, c)
+  const pinnedWorkerIds = new Set<string>()
   for (const edge of resolvedCross) {
-    const hostLead = leadBySession.get(edge.from.agent.sessionId)
-    if (!hostLead || hostLead.agent.sessionId === edge.to.agent.sessionId) continue
-    if (edge.to.kind !== 'core') edge.to.pinnedBy = hostLead
+    const fromLead = leadBySession.get(edge.from.agent.sessionId)
+    const toLead = leadBySession.get(edge.to.agent.sessionId)
+    if (!fromLead || !toLead || fromLead.agent.sessionId === toLead.agent.sessionId) continue
+    if (edge.to.kind !== 'core') {
+      edge.to.pinnedBy = fromLead
+      edge.to.pinnedOriginLead = toLead
+      pinnedWorkerIds.add(edge.to.agent.id)
+      fromLead.siphonRole = 'active-caller'
+      if (!toLead.working && !toLead.urgent && !toLead.siphonRole) toLead.siphonRole = 'dormant-origin'
+    } else if (edge.from.kind !== 'core') {
+      edge.from.pinnedBy = toLead
+      edge.from.pinnedOriginLead = fromLead
+      pinnedWorkerIds.add(edge.from.agent.id)
+      toLead.siphonRole = 'active-caller'
+      if (!fromLead.working && !fromLead.urgent && !fromLead.siphonRole) fromLead.siphonRole = 'dormant-origin'
+    } else if (edge.kind !== 'read') {
+      fromLead.siphonRole = 'active-caller'
+      if (!toLead.working && !toLead.urgent && !toLead.siphonRole) toLead.siphonRole = 'dormant-origin'
+    }
+  }
+  const originWorkingUnpinned = new Set<string>()
+  for (const w of [...orbitWorkers, ...shellWorkers]) {
+    if (w.working && !pinnedWorkerIds.has(w.agent.id)) originWorkingUnpinned.add(w.agent.sessionId)
+  }
+  for (const c of core) {
+    if (c.siphonRole === 'dormant-origin' && originWorkingUnpinned.has(c.agent.sessionId)) {
+      c.siphonRole = null
+    }
   }
 
   const movingWorkers = realWorkers.filter(point => point.working)
@@ -771,31 +799,31 @@ function projectScene(
     p.neuralNode.curAng = p.curAng
   }
 
-  // Pull borrowed sub-agents toward the borrowing New Lead (pinned between owner shell and borrowing Lead)
+  // Pull borrowed sub-agents calmly to an outward Lagrange station with a rim-anchored Origin Anchor Port
   for (const p of [...scene.orbitWorkers, ...scene.shellWorkers]) {
     const host = p.pinnedBy
     if (!host) continue
-    p.pinnedFromOriginX = p.x
-    p.pinnedFromOriginY = p.y
-    const dx = p.x - host.x
-    const dy = p.y - host.y
-    const dist = Math.hypot(dx, dy) || 1
-    const ux = dx / dist
-    const uy = dy / dist
-    const nx = -uy
-    const ny = ux
-    const pullDist = clamp(dist * 0.48, 28, Math.max(28, dist - 14))
-    const sway = live ? Math.sin(T * 2.3 + p.phase) * 1.8 : 0
-    let pinX = host.x + ux * pullDist + nx * sway
-    let pinY = host.y + uy * pullDist + ny * sway
-    const minCoreClear = Math.max(30, Math.hypot(host.x, host.y) + 18)
-    const pinRad = Math.hypot(pinX, pinY)
-    if (pinRad < minCoreClear) {
-      const rx = pinRad > 0.5 ? pinX / pinRad : ux
-      const ry = pinRad > 0.5 ? pinY / pinRad : uy
-      pinX = rx * minCoreClear
-      pinY = ry * minCoreClear
+    const baseAngle = Math.hypot(host.x, host.y) > 1.5
+      ? Math.atan2(host.y, host.x) + (hash01(`${p.agent.id}la`) - 0.5) * 0.45
+      : p.baseAng
+    const floatAng = baseAngle + (live ? Math.sin(T * 1.15 + p.phase) * 0.14 : 0)
+    const floatR = Math.max(46, Math.hypot(host.x, host.y) + 28) + (live ? Math.cos(T * 1.45 + p.phase) * 2.4 : 0)
+    const pinX = Math.cos(floatAng) * floatR
+    const pinY = Math.sin(floatAng) * floatR
+
+    const originLead = p.pinnedOriginLead
+    if (originLead) {
+      const odx = pinX - originLead.x
+      const ody = pinY - originLead.y
+      const oDist = Math.hypot(odx, ody) || 1
+      const portOffset = originLead.radius * originLead.orbitScale + 4
+      p.pinnedFromOriginX = originLead.x + (odx / oDist) * portOffset
+      p.pinnedFromOriginY = originLead.y + (ody / oDist) * portOffset
+    } else {
+      p.pinnedFromOriginX = undefined
+      p.pinnedFromOriginY = undefined
     }
+
     p.x = pinX
     p.y = pinY
     p.z = Math.max(0.75, p.z)
@@ -1207,14 +1235,16 @@ function drawOrbCoreLeads(
   for (const p of orderedCore) {
     const sameTeam = !focus || focus.agent.sessionId === p.agent.sessionId
     const isSel = focus === p
-    const dm = (isSel ? 1.15 : sameTeam ? 1 : 0.26) * baseAlpha
+    const dormantOrigin = p.siphonRole === 'dormant-origin' && !isSel
+    const activeCaller = p.siphonRole === 'active-caller'
+    const dm = (isSel ? 1.15 : dormantOrigin ? 0.54 : sameTeam ? 1 : 0.26) * baseAlpha
     const sk = p.orbitScale * (isSel ? 1.25 : 1)
     const br = live ? Math.sin(T * 1.4 + p.phase) : 0.35
     const bCol = p.brandColor
-    const sCol = p.working || p.urgent ? p.statusColor : bCol
+    const sCol = activeCaller ? NEURAL_PALETTE.call : p.working || p.urgent ? p.statusColor : bCol
 
     ctx.globalCompositeOperation = 'lighter'
-    blit(ctx, glowS(p.urgent ? p.statusColor : bCol, dpr), p.x, p.y, 72 * sk * (1 + 0.05 * br), Math.min(1, 0.44 * dm))
+    blit(ctx, glowS(activeCaller ? NEURAL_PALETTE.call : p.urgent ? p.statusColor : bCol, dpr), p.x, p.y, 72 * sk * (1 + 0.05 * br), Math.min(1, 0.44 * dm))
 
     ctx.save()
     ctx.translate(p.x, p.y)
@@ -1233,6 +1263,29 @@ function drawOrbCoreLeads(
     ctx.fill()
 
     drawBrandLeadMark(ctx, p.x, p.y, sk * 0.72, p.brand, sCol, T, live, Math.min(1, dm), orderedCore.length <= 2 || isSel)
+
+    if (activeCaller) {
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.save()
+      ctx.translate(p.x, p.y)
+      ctx.rotate(0.42 + (live ? T * 0.85 : 0.3))
+      ctx.scale(1, 0.48)
+      ctx.strokeStyle = NEURAL_PALETTE.call
+      ctx.lineWidth = 0.95
+      ctx.globalAlpha = Math.min(1, 0.56 * dm)
+      ctx.beginPath()
+      ctx.arc(0, 0, (p.radius + 5.5) * sk, 0, TAU)
+      ctx.stroke()
+      ctx.restore()
+      for (let m = 0; m < 4; m++) {
+        const mSp = live ? ((T * (0.55 + m * 0.12) + m * 0.25) % 1 + 1) % 1 : 0.25 + m * 0.18
+        const mR = (p.radius + 11 * (1 - mSp) + 3) * sk
+        const mA = m * 1.57 + (live ? T * 1.9 : 0.5) + mSp * 2.1
+        const mx = p.x + Math.cos(mA) * mR
+        const my = p.y + Math.sin(mA) * mR * 0.62
+        blit(ctx, pinS(m % 2 === 0 ? NEURAL_PALETTE.call : NEURAL_PALETTE.run, dpr), mx, my, 7.5 * sk, Math.min(1, Math.sin(mSp * Math.PI) * 0.88 * dm))
+      }
+    }
 
     if (p.urgent || isSel) {
       ctx.globalCompositeOperation = 'lighter'
@@ -1260,65 +1313,126 @@ function drawOrbCrossEdges(
     const edge = scene.crossEdges[i]
     const col = edge.kind === 'send' ? NEURAL_PALETTE.call : edge.kind === 'wait' ? NEURAL_PALETTE.ask : NEURAL_PALETTE.sent
     const secondary = edge.kind === 'read' ? NEURAL_PALETTE.run : NEURAL_PALETTE.think
+    const shared = edge.to.pinnedBy ? edge.to : edge.from.pinnedBy ? edge.from : null
+    const caller = shared === edge.to ? edge.from : shared === edge.from ? edge.to : edge.from
+    const target = shared ?? edge.to
+    const originCol = shared?.pinnedOriginLead?.brandColor ?? (target.kind === 'core' ? target.brandColor : secondary)
     const sameFocus = !focus || focus === edge.from || focus === edge.to
       || focus.agent.sessionId === edge.from.agent.sessionId || focus.agent.sessionId === edge.to.agent.sessionId
     const dm = baseAlpha * (sameFocus ? 1 : 0.22)
 
-    if (edge.to.pinnedBy && edge.to.pinnedFromOriginX !== undefined && edge.to.pinnedFromOriginY !== undefined) {
+    if (shared?.pinnedBy && shared.pinnedFromOriginX !== undefined && shared.pinnedFromOriginY !== undefined) {
+      const ox = shared.pinnedFromOriginX, oy = shared.pinnedFromOriginY
+      const px = shared.x, py = shared.y
+      const odx = px - ox, ody = py - oy, oDist = Math.hypot(odx, ody) || 1
+      const onx = -ody / oDist, ony = odx / oDist
+      const bow = clamp(oDist * 0.15, 5, 14)
+      const omx1 = (ox + px) * 0.5 + onx * bow
+      const omy1 = (oy + py) * 0.5 + ony * bow
+      const omx2 = (ox + px) * 0.5 - onx * bow * 0.8
+      const omy2 = (oy + py) * 0.5 - ony * bow * 0.8
+      const strandCol = mixHex(originCol, col, 0.35)
+
       ctx.globalCompositeOperation = 'lighter'
-      ctx.strokeStyle = secondary
-      ctx.lineWidth = 0.75
-      ctx.globalAlpha = 0.36 * dm
-      ctx.setLineDash([2, 3])
+      ctx.strokeStyle = originCol
+      ctx.lineWidth = 0.9
+      ctx.globalAlpha = 0.44 * dm
       ctx.beginPath()
-      ctx.moveTo(edge.to.pinnedFromOriginX, edge.to.pinnedFromOriginY)
-      ctx.lineTo(edge.to.x, edge.to.y)
+      ctx.moveTo(ox, oy)
+      ctx.quadraticCurveTo(omx1, omy1, px, py)
       ctx.stroke()
-      ctx.setLineDash([])
+
+      ctx.strokeStyle = strandCol
+      ctx.lineWidth = 0.65
+      ctx.globalAlpha = 0.3 * dm
+      ctx.beginPath()
+      ctx.moveTo(ox, oy)
+      ctx.quadraticCurveTo(omx2, omy2, px, py)
+      ctx.stroke()
+
+      if (live) {
+        const oph = ((T * 0.38 + i * 0.27) % 1 + 1) % 1
+        const ow = 1 - oph
+        const obx = ow * ow * ox + 2 * ow * oph * omx1 + oph * oph * px
+        const oby = ow * ow * oy + 2 * ow * oph * omy1 + oph * oph * py
+        blit(ctx, pinS(originCol, dpr), obx, oby, 8, 0.85 * dm)
+      }
+
+      blit(ctx, pinS(originCol, dpr), ox, oy, 8.5, 0.92 * dm)
+      ctx.strokeStyle = originCol
+      ctx.lineWidth = 0.9
+      ctx.globalAlpha = 0.7 * dm
+      ctx.beginPath()
+      ctx.arc(ox, oy, 3.2, 0, TAU)
+      ctx.stroke()
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = 0.92 * dm
+      ctx.fillStyle = mixHex(originCol, '#ffffff', 0.72)
+      ctx.beginPath()
+      ctx.arc(ox, oy, 1.3, 0, TAU)
+      ctx.fill()
     }
 
-    const dx = edge.to.x - edge.from.x, dy = edge.to.y - edge.from.y
-    const mx = (edge.from.x + edge.to.x) * 0.5 - dy * 0.24
-    const my = (edge.from.y + edge.to.y) * 0.5 + dx * 0.24
+    const dx = target.x - caller.x, dy = target.y - caller.y
+    const dist = Math.hypot(dx, dy) || 1
+    const nx = -dy / dist, ny = dx / dist
+    const mx = (caller.x + target.x) * 0.5 - dy * 0.24
+    const my = (caller.y + target.y) * 0.5 + dx * 0.24
     ctx.globalCompositeOperation = 'lighter'
     ctx.strokeStyle = col
-    ctx.lineWidth = edge.to.pinnedBy ? 1.4 : 1.1
-    ctx.globalAlpha = 0.8 * dm
-    if (!edge.to.pinnedBy) ctx.setLineDash([3, 3])
+    ctx.lineWidth = shared?.pinnedBy ? 1.4 : 1.15
+    ctx.globalAlpha = 0.82 * dm
     ctx.beginPath()
-    ctx.moveTo(edge.from.x, edge.from.y)
-    ctx.quadraticCurveTo(mx, my, edge.to.x, edge.to.y)
+    ctx.moveTo(caller.x, caller.y)
+    ctx.quadraticCurveTo(mx, my, target.x, target.y)
     ctx.stroke()
-    ctx.setLineDash([])
+
+    if (shared?.pinnedBy) {
+      ctx.strokeStyle = secondary
+      ctx.lineWidth = 0.85
+      ctx.globalAlpha = 0.46 * dm
+      ctx.beginPath()
+      ctx.moveTo(caller.x, caller.y)
+      ctx.quadraticCurveTo(mx + nx * 4, my + ny * 4, target.x, target.y)
+      ctx.stroke()
+    }
 
     if (live) {
       const ph = ((T * 0.65 + i * 0.31) % 1 + 1) % 1
       const w = 1 - ph
-      const bx = w * w * edge.from.x + 2 * w * ph * mx + ph * ph * edge.to.x
-      const by = w * w * edge.from.y + 2 * w * ph * my + ph * ph * edge.to.y
+      const bx = w * w * caller.x + 2 * w * ph * mx + ph * ph * target.x
+      const by = w * w * caller.y + 2 * w * ph * my + ph * ph * target.y
       blit(ctx, pinS(col, dpr), bx, by, 10, 0.92 * dm)
+      if (shared?.pinnedBy || edge.kind !== 'read') {
+        const rph = 1 - (((T * 0.52 + i * 0.43) % 1 + 1) % 1)
+        const rw = 1 - rph
+        const rbx = rw * rw * caller.x + 2 * rw * rph * mx + rph * rph * target.x
+        const rby = rw * rw * caller.y + 2 * rw * rph * my + rph * rph * target.y
+        blit(ctx, pinS(shared?.pinnedBy ? NEURAL_PALETTE.run : originCol, dpr), rbx, rby, 8.5, 0.82 * dm)
+      }
     }
 
-    if (edge.to.pinnedBy) {
-      blit(ctx, glowS(edge.to.brandColor, dpr), edge.to.x, edge.to.y, 26, 0.36 * dm)
-      blit(ctx, pinS(col, dpr), edge.to.x, edge.to.y, 15, 0.96 * dm)
+    if (shared?.pinnedBy) {
+      blit(ctx, glowS(shared.brandColor, dpr), shared.x, shared.y, 26, 0.36 * dm)
+      blit(ctx, pinS(col, dpr), shared.x, shared.y, 15, 0.96 * dm)
       ctx.globalCompositeOperation = 'source-over'
       ctx.globalAlpha = dm
-      ctx.fillStyle = mixHex(edge.to.brandColor, '#ffffff', 0.7)
+      ctx.fillStyle = mixHex(shared.brandColor, '#ffffff', 0.7)
       ctx.beginPath()
-      ctx.arc(edge.to.x, edge.to.y, 2.3, 0, TAU)
+      ctx.arc(shared.x, shared.y, 2.3, 0, TAU)
       ctx.fill()
-      drawBrandNodeGlyph(ctx, edge.to.neuralNode, col, true, T, live, 0.55, dm, 0.72)
+      drawBrandNodeGlyph(ctx, shared.neuralNode, col, true, T, live, 0.55, dm, 0.72)
       drawPinLockReticle(
         ctx,
-        edge.to.x,
-        edge.to.y,
-        Math.max(5.5, edge.to.radius * edge.to.orbitScale + 1.2),
+        shared.x,
+        shared.y,
+        Math.max(5.5, shared.radius * shared.orbitScale + 1.2),
         col,
         secondary,
         T,
         live,
         0.94 * dm,
+        originCol,
       )
     }
   }

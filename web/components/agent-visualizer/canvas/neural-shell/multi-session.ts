@@ -19,6 +19,7 @@ import {
   TAU,
   clamp,
   isAskStatus,
+  isMovingStatus,
   mixHex,
   rgba,
   statusColor,
@@ -27,6 +28,7 @@ import {
   type LiveCrossTether,
   type LiveTarget,
   type NeuralMotion,
+  type NeuralNode,
   type NeuralRenderState,
   type NeuralViewport,
   type OverviewSessionEntry,
@@ -638,6 +640,40 @@ export function paintLiveCosmosBackdrop(g: CanvasRenderingContext2D, cosmos: Liv
   g.fillRect(0, 0, width, height)
 }
 
+function resolveSharedTetherRoles(t: LiveCrossTether): {
+  sharedNode: NeuralNode | null
+  originSessionId: string
+  callerSessionId: string
+  callerNode: NeuralNode
+  reversed: boolean
+} {
+  if (t.toNode.kind !== 'lead') {
+    return {
+      sharedNode: t.toNode,
+      originSessionId: t.toSessionId,
+      callerSessionId: t.fromSessionId,
+      callerNode: t.fromNode,
+      reversed: false,
+    }
+  }
+  if (t.fromNode.kind !== 'lead') {
+    return {
+      sharedNode: t.fromNode,
+      originSessionId: t.fromSessionId,
+      callerSessionId: t.toSessionId,
+      callerNode: t.toNode,
+      reversed: true,
+    }
+  }
+  return {
+    sharedNode: null,
+    originSessionId: t.toSessionId,
+    callerSessionId: t.fromSessionId,
+    callerNode: t.fromNode,
+    reversed: false,
+  }
+}
+
 function drawCrossTethers(
   ctx: CanvasRenderingContext2D,
   tethers: readonly LiveCrossTether[],
@@ -650,120 +686,211 @@ function drawCrossTethers(
   ctx.lineCap = 'round'
   for (let i = 0; i < tethers.length; i++) {
     const t = tethers[i]
+    const roles = resolveSharedTetherRoles(t)
     const primary = t.kind === 'send' ? NEURAL_PALETTE.call : t.kind === 'wait' ? NEURAL_PALETTE.ask : NEURAL_PALETTE.sent
     const secondary = t.kind === 'read' ? NEURAL_PALETTE.run : NEURAL_PALETTE.think
+    const originCol = t.originColor ?? secondary
 
-    // 1. Stretched origin pull filament from the lending Lead's shell socket to the pulled-out pinned sub-agent
+    // 1. Anchored Origin Anchor Port + smooth Twin-Strand Lineage Arcs (no floating empty orbit ring, no coarse dashes)
+    const shared = roles.sharedNode ?? t.toNode
+    const caller = roles.callerNode
     if (t.pinned && t.originX !== undefined && t.originY !== undefined) {
       const ox = t.originX, oy = t.originY
-      const px = t.toNode.x, py = t.toNode.y
+      const px = shared.x, py = shared.y
       const odx = px - ox, ody = py - oy, oDist = Math.hypot(odx, ody) || 1
-      const omx = (ox + px) * 0.5 - (ody / oDist) * Math.min(24, oDist * 0.18)
-      const omy = (oy + py) * 0.5 + (odx / oDist) * Math.min(24, oDist * 0.18)
+      const oux = odx / oDist, ouy = ody / oDist
+      const onx = -ouy, ony = oux
+      const endX = oDist > 16 ? px - oux * 11 : px
+      const endY = oDist > 16 ? py - ouy * 11 : py
+      const bow = clamp(oDist * 0.14, 7, 22)
+      const mx1 = (ox + endX) * 0.5 + onx * bow
+      const my1 = (oy + endY) * 0.5 + ony * bow
+      const mx2 = (ox + endX) * 0.5 - onx * bow * 0.85
+      const my2 = (oy + endY) * 0.5 - ony * bow * 0.85
 
       ctx.globalCompositeOperation = 'lighter'
-      ctx.strokeStyle = secondary
-      ctx.lineWidth = 0.85
-      ctx.globalAlpha = 0.34
-      ctx.setLineDash([2, 3.5])
+      const strandBlend = mixHex(originCol, primary, 0.36)
+
+      ctx.strokeStyle = originCol
+      ctx.lineWidth = 1.05
+      ctx.globalAlpha = 0.46
       ctx.beginPath()
       ctx.moveTo(ox, oy)
-      ctx.quadraticCurveTo(omx, omy, px, py)
+      ctx.quadraticCurveTo(mx1, my1, endX, endY)
       ctx.stroke()
-      ctx.setLineDash([])
 
-      // Faint vacated shell socket ring on the old shell
-      ctx.strokeStyle = primary
-      ctx.lineWidth = 0.8
-      ctx.globalAlpha = 0.42
+      ctx.strokeStyle = strandBlend
+      ctx.lineWidth = 0.78
+      ctx.globalAlpha = 0.32
       ctx.beginPath()
-      ctx.arc(ox, oy, 4.5, 0, TAU)
+      ctx.moveTo(ox, oy)
+      ctx.quadraticCurveTo(mx2, my2, endX, endY)
       ctx.stroke()
+
+      const originBeads = rich ? 3 : 2
+      for (let b = 0; b < originBeads; b++) {
+        const ph = live ? ((T * 0.36 + b / originBeads + i * 0.19) % 1 + 1) % 1 : (0.25 + b * 0.34) % 1
+        const w = 1 - ph
+        const cmx = b % 2 === 0 ? mx1 : mx2
+        const cmy = b % 2 === 0 ? my1 : my2
+        const bx = w * w * ox + 2 * w * ph * cmx + ph * ph * endX
+        const by = w * w * oy + 2 * w * ph * cmy + ph * ph * endY
+        blit(ctx, pinS(b % 2 === 0 ? originCol : strandBlend, dpr), bx, by, 10.5, 0.88)
+      }
+
+      // Breathing Origin Anchor Port docked statically on the stretched tip of the Origin shell
+      const portR = 4.2 + (live ? Math.sin(T * 2.2 + i) * 0.55 : 0)
+      blit(ctx, glowS(originCol, dpr), ox, oy, 22, 0.4)
+      blit(ctx, pinS(originCol, dpr), ox, oy, 11, 0.92)
+      ctx.strokeStyle = originCol
+      ctx.lineWidth = 1.05
+      ctx.globalAlpha = 0.78
+      ctx.beginPath()
+      ctx.arc(ox, oy, portR, 0, TAU)
+      ctx.stroke()
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = 0.95
+      ctx.fillStyle = mixHex(originCol, '#ffffff', 0.72)
+      ctx.beginPath()
+      ctx.arc(ox, oy, 1.6, 0, TAU)
+      ctx.fill()
     }
 
-    const dx = t.toNode.x - t.fromNode.x
-    const dy = t.toNode.y - t.fromNode.y
-    const dist = Math.hypot(dx, dy) || 1
-    const ux = dx / dist, uy = dy / dist
-    const pad0 = t.fromNode.kind === 'lead' ? 14 : t.fromNode.r * t.fromNode.orbitScale + 5
-    const pad1 = t.pinned ? 11 : t.toNode.kind === 'lead' ? 14 : t.toNode.r * t.toNode.orbitScale + 6
-    const x0 = t.fromNode.x + ux * pad0, y0 = t.fromNode.y + uy * pad0
-    const x1 = t.toNode.x - ux * pad1, y1 = t.toNode.y - uy * pad1
-    const len = Math.hypot(x1 - x0, y1 - y0)
-
-    if (len >= 8) {
-      const nx = -uy, ny = ux
-      const curve = clamp(len * 0.2, 12, 62) * (i % 2 === 0 ? 1 : -1)
-      const mx = (x0 + x1) * 0.5 + nx * curve
-      const my = (y0 + y1) * 0.5 + ny * curve
-
-      ctx.globalCompositeOperation = 'lighter'
-      ctx.strokeStyle = primary
-      ctx.lineWidth = t.pinned ? 1.55 : 1.3
-      ctx.globalAlpha = t.pinned ? 0.78 : 0.58
-      if (!t.pinned) ctx.setLineDash([4, 4])
-      ctx.beginPath()
-      ctx.moveTo(x0, y0)
-      ctx.quadraticCurveTo(mx, my, x1, y1)
-      ctx.stroke()
-      ctx.setLineDash([])
-
-      ctx.strokeStyle = secondary
-      ctx.lineWidth = 0.9
-      ctx.globalAlpha = t.pinned ? 0.48 : 0.36
-      ctx.beginPath()
-      ctx.moveTo(x0, y0)
-      ctx.quadraticCurveTo(mx + nx * 5.5, my + ny * 5.5, x1, y1)
-      ctx.stroke()
-
-      const qxy = (u: number): [number, number] => {
-        const w = 1 - u
-        return [w * w * x0 + 2 * w * u * mx + u * u * x1, w * w * y0 + 2 * w * u * my + u * u * y1]
-      }
-      const beads = rich ? 3 : 2
-      for (let b = 0; b < beads; b++) {
-        const ph = live ? ((T * 0.6 + b / beads + i * 0.21) % 1 + 1) % 1 : (0.28 + b * 0.35) % 1
-        const [bx, by] = qxy(ph)
-        blit(ctx, pinS(b % 2 === 0 ? primary : secondary, dpr), bx, by, 13, 0.95)
-      }
-      if (rich && t.kind === 'send') {
-        const retPh = live ? 1 - (((T * 0.44 + i * 0.37) % 1 + 1) % 1) : 0.62
-        const [rx, ry] = qxy(retPh)
-        blit(ctx, pinS(NEURAL_PALETTE.run, dpr), rx, ry, 10, 0.8)
-      }
-    }
-
-    // 2. Borrowed pinned sub-agent body & rotating Pin-Lock Reticle OR Lead-to-Lead relay ring
-    const bMeta = BRAND_META[t.toNode.brand]
-    const nodeCol = t.toNode.brand !== 'generic' ? bMeta.primary : primary
     if (t.pinned) {
+      const dx = shared.x - caller.x
+      const dy = shared.y - caller.y
+      const dist = Math.hypot(dx, dy) || 1
+      const ux = dx / dist, uy = dy / dist
+      const pad0 = caller.kind === 'lead' ? 14 : caller.r * caller.orbitScale + 5
+      const pad1 = 11
+      const x0 = caller.x + ux * pad0, y0 = caller.y + uy * pad0
+      const x1 = shared.x - ux * pad1, y1 = shared.y - uy * pad1
+      const len = Math.hypot(x1 - x0, y1 - y0)
+
+      if (len >= 8) {
+        const nx = -uy, ny = ux
+        const curve = clamp(len * 0.2, 12, 62) * (i % 2 === 0 ? 1 : -1)
+        const mx = (x0 + x1) * 0.5 + nx * curve
+        const my = (y0 + y1) * 0.5 + ny * curve
+
+        ctx.globalCompositeOperation = 'lighter'
+        ctx.strokeStyle = primary
+        ctx.lineWidth = 1.65
+        ctx.globalAlpha = 0.84
+        ctx.beginPath()
+        ctx.moveTo(x0, y0)
+        ctx.quadraticCurveTo(mx, my, x1, y1)
+        ctx.stroke()
+
+        ctx.strokeStyle = secondary
+        ctx.lineWidth = 0.95
+        ctx.globalAlpha = 0.54
+        ctx.beginPath()
+        ctx.moveTo(x0, y0)
+        ctx.quadraticCurveTo(mx + nx * 5.5, my + ny * 5.5, x1, y1)
+        ctx.stroke()
+
+        const qxy = (u: number): [number, number] => {
+          const w = 1 - u
+          return [w * w * x0 + 2 * w * u * mx + u * u * x1, w * w * y0 + 2 * w * u * my + u * u * y1]
+        }
+        const cmdBeads = rich ? 3 : 2
+        for (let b = 0; b < cmdBeads; b++) {
+          const ph = live ? ((T * 0.62 + b / cmdBeads + i * 0.21) % 1 + 1) % 1 : (0.28 + b * 0.35) % 1
+          const [bx, by] = qxy(ph)
+          blit(ctx, pinS(b % 2 === 0 ? primary : secondary, dpr), bx, by, 13, 0.95)
+        }
+        const inflowBeads = rich ? 2 : 1
+        for (let b = 0; b < inflowBeads; b++) {
+          const retPh = live ? 1 - (((T * 0.52 + b / inflowBeads + i * 0.37) % 1 + 1) % 1) : (0.65 - b * 0.32)
+          const [rx, ry] = qxy(retPh)
+          blit(ctx, pinS(b % 2 === 0 ? NEURAL_PALETTE.run : originCol, dpr), rx, ry, 11.5, 0.88)
+        }
+      }
+
+      // 2. Borrowed pinned sub-agent body & rotating Dual-Tone Split Halo
+      const bMeta = BRAND_META[shared.brand]
+      const nodeCol = shared.brand !== 'generic' ? bMeta.primary : primary
       ctx.globalCompositeOperation = 'lighter'
-      blit(ctx, glowS(nodeCol, dpr), t.toNode.x, t.toNode.y, 44, 0.38)
-      blit(ctx, pinS(primary, dpr), t.toNode.x, t.toNode.y, 20, 0.96)
+      blit(ctx, glowS(nodeCol, dpr), shared.x, shared.y, 44, 0.38)
+      blit(ctx, pinS(primary, dpr), shared.x, shared.y, 20, 0.96)
       ctx.globalCompositeOperation = 'source-over'
       ctx.globalAlpha = 1
       ctx.fillStyle = mixHex(nodeCol, '#ffffff', 0.72)
       ctx.beginPath()
-      ctx.arc(t.toNode.x, t.toNode.y, 3.0, 0, TAU)
+      ctx.arc(shared.x, shared.y, 3.0, 0, TAU)
       ctx.fill()
-      drawBrandNodeGlyph(ctx, t.toNode, primary, true, T, live, 0.6, 1, 1.05)
-      drawPinLockReticle(ctx, t.toNode.x, t.toNode.y, 8.2, primary, secondary, T, live, 0.95)
-    } else {
-      const endR = (t.toNode.kind === 'dust' ? 6.5 : t.toNode.r * t.toNode.orbitScale + 4.5)
+      drawBrandNodeGlyph(ctx, shared, primary, true, T, live, 0.6, 1, 1.05)
+      drawPinLockReticle(ctx, shared.x, shared.y, 8.2, primary, secondary, T, live, 0.96, originCol)
+      continue
+    }
+
+    // Lead-to-Lead smooth siphon ribbon streaming from Origin shell tip into active New Lead
+    const sxBase = t.originX ?? t.toNode.x
+    const syBase = t.originY ?? t.toNode.y
+    const sdx = t.fromNode.x - sxBase
+    const sdy = t.fromNode.y - syBase
+    const sDist = Math.hypot(sdx, sdy) || 1
+    const sux = sdx / sDist, suy = sdy / sDist
+    const snx = -suy, sny = sux
+    const x0 = t.originX !== undefined ? sxBase : sxBase + sux * (t.toNode.kind === 'lead' ? 14 : t.toNode.r * t.toNode.orbitScale + 6)
+    const y0 = t.originY !== undefined ? syBase : syBase + suy * (t.toNode.kind === 'lead' ? 14 : t.toNode.r * t.toNode.orbitScale + 6)
+    const x1 = t.fromNode.x - sux * (t.fromNode.kind === 'lead' ? 14 : t.fromNode.r * t.fromNode.orbitScale + 5)
+    const y1 = t.fromNode.y - suy * (t.fromNode.kind === 'lead' ? 14 : t.fromNode.r * t.fromNode.orbitScale + 5)
+    const sLen = Math.hypot(x1 - x0, y1 - y0)
+
+    if (t.originX !== undefined && t.originY !== undefined) {
+      ctx.globalCompositeOperation = 'lighter'
+      blit(ctx, glowS(originCol, dpr), t.originX, t.originY, 20, 0.36)
+      blit(ctx, pinS(originCol, dpr), t.originX, t.originY, 10, 0.88)
+    }
+
+    if (sLen >= 8) {
+      const curve = clamp(sLen * 0.18, 10, 52) * (i % 2 === 0 ? 1 : -1)
+      const mx = (x0 + x1) * 0.5 + snx * curve
+      const my = (y0 + y1) * 0.5 + sny * curve
+
       ctx.globalCompositeOperation = 'lighter'
       ctx.strokeStyle = primary
-      ctx.lineWidth = 1.05
+      ctx.lineWidth = 1.45
       ctx.globalAlpha = 0.72
       ctx.beginPath()
-      ctx.arc(t.toNode.x, t.toNode.y, endR, 0, TAU)
+      ctx.moveTo(x0, y0)
+      ctx.quadraticCurveTo(mx, my, x1, y1)
       ctx.stroke()
-      ctx.strokeStyle = secondary
-      ctx.lineWidth = 0.75
-      ctx.globalAlpha = 0.52
+
+      ctx.strokeStyle = originCol
+      ctx.lineWidth = 0.9
+      ctx.globalAlpha = 0.44
       ctx.beginPath()
-      ctx.arc(t.toNode.x, t.toNode.y, endR + 3, 0, TAU)
+      ctx.moveTo(x0, y0)
+      ctx.quadraticCurveTo(mx + snx * 5, my + sny * 5, x1, y1)
       ctx.stroke()
+
+      const siphonBeads = rich ? 4 : 3
+      for (let b = 0; b < siphonBeads; b++) {
+        const ph = live ? ((T * 0.56 + b / siphonBeads + i * 0.23) % 1 + 1) % 1 : (0.2 + b * 0.26) % 1
+        const w = 1 - ph
+        const bx = w * w * x0 + 2 * w * ph * mx + ph * ph * x1
+        const by = w * w * y0 + 2 * w * ph * my + ph * ph * y1
+        blit(ctx, pinS(b % 2 === 0 ? primary : originCol, dpr), bx, by, 12.5, 0.92)
+      }
     }
+
+    const endR = t.toNode.kind === 'dust' ? 6.5 : t.toNode.r * t.toNode.orbitScale + 4.5
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.strokeStyle = primary
+    ctx.lineWidth = 1.05
+    ctx.globalAlpha = 0.68
+    ctx.beginPath()
+    ctx.arc(t.toNode.x, t.toNode.y, endR, 0, TAU)
+    ctx.stroke()
+    ctx.strokeStyle = originCol
+    ctx.lineWidth = 0.75
+    ctx.globalAlpha = 0.48
+    ctx.beginPath()
+    ctx.arc(t.toNode.x, t.toNode.y, endR + 3, 0, TAU)
+    ctx.stroke()
   }
 }
 
@@ -782,17 +909,99 @@ export function renderLiveCosmosFrame(
   const pills: { sessionId: string; pill: PlacedPill }[] = []
   const sysById = new Map(cosmos.systems.map(s => [s.sessionId, s]))
 
+  for (const sys of cosmos.systems) {
+    sys.state.tidalPull = null
+    sys.state.siphonIn = null
+  }
+
   const tethers = liveCosmosCrossTethers(cosmos)
   const tetheredPairs = new Set<string>()
   const hiddenBySession = new Map<string, Set<string>>()
+  const borrowedWorkingByCaller = new Map<string, Set<string>>()
+  const siphonTargetByOrigin = new Map<string, { callerSys: LiveCosmosSystem; hasPinnedSub: boolean; hasWorkingSub: boolean }>()
+
   for (const t of tethers) {
+    const roles = resolveSharedTetherRoles(t)
     tetheredPairs.add(`${t.fromSessionId}\0${t.toSessionId}`)
     tetheredPairs.add(`${t.toSessionId}\0${t.fromSessionId}`)
-    if (t.toNode.kind !== 'lead') {
-      const set = hiddenBySession.get(t.toSessionId)
-      if (set) set.add(t.toNode.id)
-      else hiddenBySession.set(t.toSessionId, new Set([t.toNode.id]))
+    if (roles.sharedNode) {
+      const set = hiddenBySession.get(roles.originSessionId)
+      if (set) set.add(roles.sharedNode.id)
+      else hiddenBySession.set(roles.originSessionId, new Set([roles.sharedNode.id]))
+
+      if (isMovingStatus(roles.sharedNode.status)) {
+        const wSet = borrowedWorkingByCaller.get(roles.callerSessionId)
+        if (wSet) wSet.add(roles.sharedNode.id)
+        else borrowedWorkingByCaller.set(roles.callerSessionId, new Set([roles.sharedNode.id]))
+      }
     }
+    const originSys = sysById.get(roles.originSessionId)
+    const callerSys = sysById.get(roles.callerSessionId)
+    if (originSys && callerSys && originSys !== callerSys && (roles.sharedNode !== null || t.kind !== 'read')) {
+      const prev = siphonTargetByOrigin.get(originSys.sessionId)
+      const hasPinnedSub = (prev?.hasPinnedSub ?? false) || roles.sharedNode !== null
+      const hasWorkingSub = (prev?.hasWorkingSub ?? false) || Boolean(roles.sharedNode && isMovingStatus(roles.sharedNode.status))
+      siphonTargetByOrigin.set(originSys.sessionId, {
+        callerSys: prev?.hasPinnedSub && roles.sharedNode === null ? prev.callerSys : callerSys,
+        hasPinnedSub,
+        hasWorkingSub,
+      })
+    }
+  }
+
+  const dormantOriginIds = new Set<string>()
+  for (const sys of cosmos.systems) {
+    const lentIds = hiddenBySession.get(sys.sessionId)
+    const lentCount = lentIds?.size ?? 0
+    const localWorking = lentCount > 0
+      ? sys.state.model.live.filter(n => n.kind !== 'lead' && !lentIds!.has(n.id) && isMovingStatus(n.status)).length
+      : sys.state.model.counts.working
+    if (
+      !sys.state.model.leadActive &&
+      sys.state.model.counts.needsYou === 0 &&
+      localWorking === 0 &&
+      (lentCount > 0 || siphonTargetByOrigin.has(sys.sessionId))
+    ) {
+      dormantOriginIds.add(sys.sessionId)
+    }
+  }
+
+  const callerInflow = new Map<string, { strength: number; accent: string; ux: number; uy: number }>()
+  for (const [originId, info] of siphonTargetByOrigin) {
+    const originSys = sysById.get(originId)
+    const callerSys = info.callerSys
+    if (!originSys || !callerSys) continue
+    const dx = callerSys.state.cx - originSys.state.cx
+    const dy = callerSys.state.cy - originSys.state.cy
+    const dist = Math.hypot(dx, dy) || 1
+    const ux = dx / dist, uy = dy / dist
+    const spaceScale = clamp(
+      (dist - originSys.state.model.shell.r - callerSys.state.model.shell.r - 16) /
+        Math.max(40, originSys.state.model.shell.r * 1.15),
+      0.25,
+      1,
+    )
+    const isDormant = dormantOriginIds.has(originId)
+    originSys.state.tidalPull = {
+      ux,
+      uy,
+      strength: (isDormant ? 0.92 : 0.6) * spaceScale,
+      accent: NEURAL_PALETTE.call,
+    }
+    const inStrength = info.hasWorkingSub || info.hasPinnedSub ? 1.0 : 0.78
+    const prevIn = callerInflow.get(callerSys.sessionId)
+    if (!prevIn || inStrength > prevIn.strength) {
+      callerInflow.set(callerSys.sessionId, {
+        strength: inStrength,
+        accent: BRAND_META[originSys.state.model.leadBrand].primary,
+        ux: -ux,
+        uy: -uy,
+      })
+    }
+  }
+  for (const [callerId, inflow] of callerInflow) {
+    const callerSys = sysById.get(callerId)
+    if (callerSys) callerSys.state.siphonIn = inflow
   }
 
   const bridges = liveCosmosBridges(cosmos)
@@ -841,6 +1050,7 @@ export function renderLiveCosmosFrame(
   const pendingSysLabels: Array<{
     sys: LiveCosmosSystem
     sysDim: number
+    labelDim: number
     titleStr: string
     sub: string
     subFont: string
@@ -849,10 +1059,15 @@ export function renderLiveCosmosFrame(
   }> = []
 
   for (const sys of cosmos.systems) {
-    const sysDim = !focusSysId || focusSysId === sys.sessionId ? 1 : 0.42
+    const baseFocusDim = !focusSysId || focusSysId === sys.sessionId ? 1 : 0.42
+    const isDormantOrigin = dormantOriginIds.has(sys.sessionId)
+    const sysDim = isDormantOrigin && focusSysId !== sys.sessionId ? baseFocusDim * 0.44 : baseFocusDim
+    const sysMotion: NeuralMotion = isDormantOrigin && motion === 'full' ? 'low' : motion
+    const labelDim = isDormantOrigin && !focusSysId ? 0.8 : baseFocusDim
+
     const hId = hoverTarget?.sessionId === sys.sessionId ? hoverTarget.nodeId : null
     const sId = selectedTarget?.sessionId === sys.sessionId ? selectedTarget.nodeId : null
-    const sysPills = renderNeuralFrame(ctx, sys.state, time, motion, hId, sId, dpr, {
+    const sysPills = renderNeuralFrame(ctx, sys.state, time, sysMotion, hId, sId, dpr, {
       sysDim,
       skipPills: true,
       hiddenNodeIds: hiddenBySession.get(sys.sessionId),
@@ -869,10 +1084,32 @@ export function renderLiveCosmosFrame(
       const titleStr = fitText(sys.title, fTitle, maxTitleW)
 
       const c = sys.state.model.counts
+      const lentIds = hiddenBySession.get(sys.sessionId)
+      const lentCount = lentIds?.size ?? 0
+      const borrowedWorking = borrowedWorkingByCaller.get(sys.sessionId)?.size ?? 0
+      const localWorking = lentCount > 0
+        ? sys.state.model.live.filter(n => n.kind !== 'lead' && !lentIds!.has(n.id) && isMovingStatus(n.status)).length
+        : c.working
+      const originBrandCol = BRAND_META[sys.state.model.leadBrand].primary
+
       const fullParts: string[] = []
       if (c.needsYou) fullParts.push(`▲ ${c.needsYou} needs you`)
-      if (c.working) fullParts.push(`${c.working} working`)
-      else if (sys.state.model.leadActive) fullParts.push(sys.state.model.lead.status === 'thinking' ? 'lead thinking' : 'lead working')
+      if (isDormantOrigin) {
+        if (lentCount > 0) fullParts.push(`${lentCount} shared`)
+        else if (c.working) fullParts.push(`${c.working} working`)
+      } else {
+        if (borrowedWorking > 0 && localWorking === 0 && !sys.state.model.leadActive) {
+          fullParts.push(`⇄ ${borrowedWorking} working`)
+        } else if (localWorking) {
+          fullParts.push(`${localWorking} working`)
+          if (borrowedWorking > 0) fullParts.push(`⇄ ${borrowedWorking} shared`)
+        } else if (sys.state.model.leadActive) {
+          fullParts.push(sys.state.model.lead.status === 'thinking' ? 'lead thinking' : 'lead working')
+          if (borrowedWorking > 0) fullParts.push(`⇄ ${borrowedWorking} shared`)
+        } else if (borrowedWorking > 0) {
+          fullParts.push(`⇄ ${borrowedWorking} working`)
+        }
+      }
       if (c.returning) fullParts.push(`${c.returning} ret`)
       if (c.failed) fullParts.push(`${c.failed} fail`)
       if (c.settled) fullParts.push(`${c.settled} done`)
@@ -883,8 +1120,22 @@ export function renderLiveCosmosFrame(
       if (fullParts.length && measure(sub, subFont) > maxSubW) {
         const compactParts: string[] = []
         if (c.needsYou) compactParts.push(`▲ ${c.needsYou} ask`)
-        if (c.working) compactParts.push(`${c.working} work`)
-        else if (sys.state.model.leadActive) compactParts.push(sys.state.model.lead.status === 'thinking' ? 'lead think' : 'lead work')
+        if (isDormantOrigin) {
+          if (lentCount > 0) compactParts.push(`${lentCount} shared`)
+          else if (c.working) compactParts.push(`${c.working} work`)
+        } else {
+          if (borrowedWorking > 0 && localWorking === 0 && !sys.state.model.leadActive) {
+            compactParts.push(`⇄ ${borrowedWorking} work`)
+          } else if (localWorking) {
+            compactParts.push(`${localWorking} work`)
+            if (borrowedWorking > 0) compactParts.push(`⇄ ${borrowedWorking} sh`)
+          } else if (sys.state.model.leadActive) {
+            compactParts.push(sys.state.model.lead.status === 'thinking' ? 'lead think' : 'lead work')
+            if (borrowedWorking > 0) compactParts.push(`⇄ ${borrowedWorking} sh`)
+          } else if (borrowedWorking > 0) {
+            compactParts.push(`⇄ ${borrowedWorking} work`)
+          }
+        }
         if (c.returning) compactParts.push(`${c.returning} ret`)
         if (c.failed) compactParts.push(`${c.failed} fail`)
         if (c.settled) compactParts.push(`${c.settled} done`)
@@ -898,19 +1149,24 @@ export function renderLiveCosmosFrame(
       }
       const subCol = c.needsYou > 0
         ? NEURAL_PALETTE.ask
-        : c.working > 0 || sys.state.model.leadActive
+        : isDormantOrigin
+        ? mixHex(originBrandCol, NEURAL_PALETTE.muted, 0.5)
+        : borrowedWorking > 0
+        ? NEURAL_PALETTE.call
+        : localWorking > 0 || sys.state.model.leadActive
         ? NEURAL_PALETTE.run
         : NEURAL_PALETTE.muted
       const boxW = Math.ceil(Math.max(measure(titleStr, fTitle), measure(sub, subFont))) + 10
-      pendingSysLabels.push({ sys, sysDim, titleStr, sub, subFont, subCol, w: boxW })
+      pendingSysLabels.push({ sys, sysDim, labelDim, titleStr, sub, subFont, subCol, w: boxW })
     }
   }
 
-  // Pull borrowed sub-agents OUT of the old Lead's shell into the tractor-beam corridor pinned toward the New Lead
+  // Pull borrowed sub-agents OUT of the old Lead's stretched shell into the calm Lagrange Bridge corridor toward the New Lead
   const pinnedByPair = new Map<string, LiveCrossTether[]>()
   for (const t of tethers) {
-    if (t.toNode.kind === 'lead') continue
-    const key = `${t.fromSessionId}\0${t.toSessionId}`
+    const roles = resolveSharedTetherRoles(t)
+    if (!roles.sharedNode) continue
+    const key = `${roles.callerSessionId}\0${roles.originSessionId}`
     const arr = pinnedByPair.get(key)
     if (arr) arr.push(t)
     else pinnedByPair.set(key, [t])
@@ -918,38 +1174,64 @@ export function renderLiveCosmosFrame(
 
   const touchedSessions = new Set<string>()
   for (const group of pinnedByPair.values()) {
-    const first = group[0]
-    const fromSys = sysById.get(first.fromSessionId)
-    const toSys = sysById.get(first.toSessionId)
+    const firstRoles = resolveSharedTetherRoles(group[0])
+    const fromSys = sysById.get(firstRoles.callerSessionId)
+    const toSys = sysById.get(firstRoles.originSessionId)
     if (!fromSys || !toSys) continue
     const dx = fromSys.state.cx - toSys.state.cx
     const dy = fromSys.state.cy - toSys.state.cy
     const dist = Math.hypot(dx, dy) || 1
     const ux = dx / dist, uy = dy / dist
     const nx = -uy, ny = ux
+    const minOriginClear = Math.max(toSys.state.model.shell.r * 1.52 + 14, toSys.state.model.shell.r + 26)
     const distFromHost = clamp(
       fromSys.state.model.shell.r + 28,
       dist * 0.36,
-      Math.max(fromSys.state.model.shell.r + 24, dist - Math.min(toSys.state.model.shell.r * 0.6, dist * 0.35)),
+      Math.max(fromSys.state.model.shell.r + 24, dist - Math.min(minOriginClear, dist * 0.42)),
     )
 
     group.forEach((t, idx) => {
-      t.originX = t.toNode.x
-      t.originY = t.toNode.y
+      const shared = resolveSharedTetherRoles(t).sharedNode!
       const fan = (idx - (group.length - 1) / 2) * 24
-      const sway = live ? Math.sin(T * 2.4 + idx * 1.3) * 2.0 : 0
-      const pinX = fromSys.state.cx - ux * distFromHost + nx * (fan + sway)
-      const pinY = fromSys.state.cy - uy * distFromHost + ny * (fan + sway)
+      const sway = live ? Math.sin(T * 1.7 + idx * 1.3) * 1.6 : 0
+      const breath = live ? Math.cos(T * 1.3 + idx * 0.9) * 1.1 : 0
+      const pinX = fromSys.state.cx - ux * (distFromHost + breath) + nx * (fan + sway)
+      const pinY = fromSys.state.cy - uy * (distFromHost + breath) + ny * (fan + sway)
+      const pdx = pinX - toSys.state.cx
+      const pdy = pinY - toSys.state.cy
+      const pDist = Math.hypot(pdx, pdy) || 1
+      const pullStretch = toSys.state.tidalPull ? 0.44 * toSys.state.tidalPull.strength : 0
+      const portR = toSys.state.model.shell.r * (1 + pullStretch) + 2
+      t.originX = toSys.state.cx + (pdx / pDist) * portR
+      t.originY = toSys.state.cy + (pdy / pDist) * portR
+      t.originColor = BRAND_META[toSys.state.model.leadBrand].primary
       t.pinX = pinX
       t.pinY = pinY
       t.pinned = true
-      t.toNode.x = pinX
-      t.toNode.y = pinY
-      t.toNode.z = 0.9
-      t.toNode.orbitZ = 0.9
-      t.toNode.orbitScale = 1.16
+      shared.x = pinX
+      shared.y = pinY
+      shared.z = 0.9
+      shared.orbitZ = 0.9
+      shared.orbitScale = 1.16
       touchedSessions.add(toSys.sessionId)
     })
+  }
+
+  for (const t of tethers) {
+    if (t.pinned) continue
+    const fromSys = sysById.get(t.fromSessionId)
+    const toSys = sysById.get(t.toSessionId)
+    if (!fromSys || !toSys) continue
+    t.originColor = BRAND_META[toSys.state.model.leadBrand].primary
+    if (t.toNode.kind === 'lead') {
+      const pdx = fromSys.state.cx - toSys.state.cx
+      const pdy = fromSys.state.cy - toSys.state.cy
+      const pDist = Math.hypot(pdx, pdy) || 1
+      const pullStretch = toSys.state.tidalPull ? 0.44 * toSys.state.tidalPull.strength : 0
+      const portR = toSys.state.model.shell.r * (1 + pullStretch) + 2
+      t.originX = toSys.state.cx + (pdx / pDist) * portR
+      t.originY = toSys.state.cy + (pdy / pDist) * portR
+    }
   }
 
   // Refresh label pill coordinates for any pulled-out pinned sub-agent so hover/needs-you pills track the new position
@@ -970,7 +1252,7 @@ export function renderLiveCosmosFrame(
   // Draw glowing cross-session borrowed-worker tethers & pinned node bodies
   drawCrossTethers(ctx, tethers, T, live, rich, dpr)
 
-  // Draw collision-free system titles + summaries (flipping above or nudging clear when handoff companions are close)
+  // Draw collision-free system titles + summaries (flipping above when stretched downward or colliding)
   if (pendingSysLabels.length) {
     const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = []
     const obstacles = [
@@ -978,23 +1260,32 @@ export function renderLiveCosmosFrame(
         const r = Math.max(s.state.model.shell.r + 8, s.state.ry * 0.72)
         return { x: s.state.cx - r, y: s.state.cy - r, w: r * 2, h: r * 2, sid: s.sessionId }
       }),
-      ...tethers.filter(t => t.pinned).map(t => ({
-        x: t.toNode.x - 16, y: t.toNode.y - 16, w: 32, h: 32, sid: '',
-      })),
+      ...tethers
+        .filter(t => t.pinned)
+        .map(t => {
+          const shared = resolveSharedTetherRoles(t).sharedNode ?? t.toNode
+          return { x: shared.x - 16, y: shared.y - 16, w: 32, h: 32, sid: '' }
+        }),
+      ...tethers
+        .filter(t => t.originX !== undefined && t.originY !== undefined)
+        .map(t => ({
+          x: t.originX! - 14, y: t.originY! - 14, w: 28, h: 28, sid: '',
+        })),
     ]
     const boxH = 26
     const maxW = cosmos.viewport.width
     const maxH = cosmos.viewport.height
 
     for (const item of pendingSysLabels) {
-      const { sys, sysDim, titleStr, sub, subFont, subCol, w } = item
+      const { sys, labelDim, titleStr, sub, subFont, subCol, w } = item
       const s = sys.state
       const baseTopBelow = clamp(sys.labelY - 11, 10, maxH - boxH - 4)
       const baseTopAbove = clamp(s.cy - Math.max(s.ry, s.model.shell.r) - 24, 6, maxH - boxH - 4)
       const cxClamped = clamp(s.cx, w * 0.5 + 8, Math.max(w * 0.5 + 8, maxW - w * 0.5 - 8))
+      const preferAbove = Boolean(s.tidalPull && s.tidalPull.uy > 0.35 && baseTopAbove >= 8)
       const candidates = [
-        { cx: cxClamped, top: baseTopBelow, pref: 0 },
-        { cx: cxClamped, top: baseTopAbove, pref: 80 },
+        { cx: cxClamped, top: baseTopBelow, pref: preferAbove ? 95 : 0 },
+        { cx: cxClamped, top: baseTopAbove, pref: preferAbove ? 0 : 80 },
         { cx: clamp(s.cx + 56, w * 0.5 + 8, Math.max(w * 0.5 + 8, maxW - w * 0.5 - 8)), top: baseTopBelow, pref: 220 },
         { cx: clamp(s.cx - 56, w * 0.5 + 8, Math.max(w * 0.5 + 8, maxW - w * 0.5 - 8)), top: baseTopBelow, pref: 220 },
         { cx: cxClamped, top: clamp(baseTopBelow + 28, 10, maxH - boxH - 4), pref: 340 },
@@ -1029,14 +1320,14 @@ export function renderLiveCosmosFrame(
       ctx.globalCompositeOperation = 'source-over'
       ctx.font = `600 11px ${SANS}`
       ctx.fillStyle = NEURAL_PALETTE.ivory
-      ctx.globalAlpha = 0.92 * sysDim
+      ctx.globalAlpha = 0.92 * labelDim
       ctx.textAlign = 'center'
       ctx.textBaseline = 'alphabetic'
       ctx.fillText(titleStr, chosen.cx, chosen.top + 11)
 
       ctx.font = subFont
       ctx.fillStyle = subCol
-      ctx.globalAlpha = 0.85 * sysDim
+      ctx.globalAlpha = 0.85 * labelDim
       ctx.fillText(sub, chosen.cx, chosen.top + 22)
     }
   }
@@ -1057,8 +1348,9 @@ export function hitLiveCosmos(
   pills: readonly { sessionId: string; pill: PlacedPill }[],
 ): LiveTarget | null {
   for (const t of liveCosmosCrossTethers(cosmos)) {
-    if (t.toNode.kind !== 'lead' && Math.hypot(t.toNode.x - x, t.toNode.y - y) <= 15) {
-      return { sessionId: t.toSessionId, nodeId: t.toNode.id }
+    const roles = resolveSharedTetherRoles(t)
+    if (roles.sharedNode && Math.hypot(roles.sharedNode.x - x, roles.sharedNode.y - y) <= 15) {
+      return { sessionId: roles.originSessionId, nodeId: roles.sharedNode.id }
     }
   }
   for (const sys of cosmos.systems) {

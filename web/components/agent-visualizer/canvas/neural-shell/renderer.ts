@@ -52,6 +52,24 @@ export function projectShell(state: NeuralRenderState, T: number, live: boolean)
     v.y = cy + y3 * persp
     v.z = normZ
   }
+
+  const pull = state.tidalPull
+  if (pull && pull.strength > 0) {
+    const rSafe = Math.max(1, shell.r)
+    for (const v of shell.verts) {
+      const rxVec = v.x - cx
+      const ryVec = v.y - cy
+      const along = (rxVec * pull.ux + ryVec * pull.uy) / rSafe
+      if (along <= 0) continue
+      const t = clamp(along, 0, 1.35)
+      const pulse = live ? 1 + 0.12 * Math.sin(T * 2.1 + v.ph * 1.7) : 1
+      const stretch = Math.pow(t, 1.9) * rSafe * 0.5 * pull.strength * pulse
+      const pinch = clamp(Math.pow(t, 1.7) * 0.28 * pull.strength, 0, 0.38)
+      const perp = -rxVec * pull.uy + ryVec * pull.ux
+      v.x += pull.ux * stretch + pull.uy * perp * pinch
+      v.y += pull.uy * stretch - pull.ux * perp * pinch
+    }
+  }
 }
 
 function projectMotePoint(
@@ -463,6 +481,9 @@ function renderShellHalf(
   const bMeta = BRAND_META[lead.brand]
   const brandPrimary = bMeta.primary
   const isBack = hemisphere === 'back'
+  const pull = state.tidalPull && state.tidalPull.strength > 0 ? state.tidalPull : null
+  const pullAccent = pull?.accent ?? NEURAL_PALETTE.call
+  const rSafe = Math.max(1, shell.r)
 
   ctx.globalCompositeOperation = 'lighter'
   if (isBack) {
@@ -477,9 +498,20 @@ function renderShellHalf(
     if (isBack ? az >= 0 : az < 0) continue
     const depth = clamp((az + 1) * 0.5, 0, 1)
     const hitFoc = focusId && (e.a.id === focusId || e.b.id === focusId)
-    ctx.strokeStyle = hitFoc ? NEURAL_PALETTE.lead : isBack ? e.a.color : mixHex(e.a.color, e.b.color, 0.5)
+    const baseEdgeCol = isBack ? e.a.color : mixHex(e.a.color, e.b.color, 0.5)
+    let edgeCol = hitFoc ? NEURAL_PALETTE.lead : baseEdgeCol
+    let edgeAlpha = (hitFoc ? (isBack ? 0.65 : 0.88) : isBack ? 0.04 + depth * 0.09 : 0.18 + depth * 0.34) * (hitFoc ? sysDim : shellDim)
+    if (pull && !hitFoc) {
+      const midAlign = (((e.a.x + e.b.x) * 0.5 - cx) * pull.ux + ((e.a.y + e.b.y) * 0.5 - cy) * pull.uy) / rSafe
+      if (midAlign > 0.45) {
+        const tip = clamp((midAlign - 0.45) / 0.85, 0, 1) * pull.strength
+        edgeCol = mixHex(baseEdgeCol, pullAccent, clamp(tip * 0.52, 0, 0.75))
+        edgeAlpha = clamp(edgeAlpha * (1 + tip * 1.1), 0, 1)
+      }
+    }
+    ctx.strokeStyle = edgeCol
     ctx.lineWidth = hitFoc ? (isBack ? 1.1 : 1.15) : isBack ? 0.55 : 0.85
-    ctx.globalAlpha = (hitFoc ? (isBack ? 0.65 : 0.88) : isBack ? 0.04 + depth * 0.09 : 0.18 + depth * 0.34) * (hitFoc ? sysDim : shellDim)
+    ctx.globalAlpha = edgeAlpha
     ctx.beginPath()
     ctx.moveTo(e.a.x, e.a.y)
     ctx.lineTo(e.b.x, e.b.y)
@@ -586,11 +618,20 @@ function renderShellHalf(
     let alpha = (isBack ? 0.22 + depth * 0.32 : 0.48 + depth * 0.52) * (hitFoc ? sysDim : shellDim)
     const twWave = v.tw && live && rich ? Math.sin(T * v.tw * 1.4 + v.ph) : 0
     if (v.tw && live && rich) alpha *= 0.72 + 0.28 * twWave
+    let vCol = v.color
+    if (pull) {
+      const vAlign = ((v.x - cx) * pull.ux + (v.y - cy) * pull.uy) / rSafe
+      if (vAlign > 0.45) {
+        const tip = clamp((vAlign - 0.45) / 0.85, 0, 1) * pull.strength
+        alpha = clamp(alpha * (1 + tip * 1.55), 0, 1)
+        if (!isFail) vCol = mixHex(v.color, pullAccent, clamp(tip * 0.42, 0, 0.68))
+      }
+    }
     const ps = (isBack ? 6.5 + depth * 5 : 9.5 + depth * 7.5) * (v.decorative ? 0.82 : 1) * (hitFoc ? 1.45 : 1) * k
-    blit(ctx, pinS(v.color, dpr), v.x, v.y, ps, clamp(alpha, 0, 1))
+    blit(ctx, pinS(vCol, dpr), v.x, v.y, ps, clamp(alpha, 0, 1))
     ctx.globalCompositeOperation = 'source-over'
     ctx.globalAlpha = clamp(alpha * 0.95, 0, 1)
-    ctx.fillStyle = hitFoc ? '#ffffff' : isFail ? NEURAL_PALETTE.fail : mixHex(v.color, '#ffffff', 0.55)
+    ctx.fillStyle = hitFoc ? '#ffffff' : isFail ? NEURAL_PALETTE.fail : mixHex(vCol, '#ffffff', 0.55)
     ctx.beginPath()
     ctx.arc(v.x, v.y, (1.1 + depth * 1.1) * (hitFoc ? 1.4 : 1) * k, 0, TAU)
     ctx.fill()
@@ -598,7 +639,7 @@ function renderShellHalf(
 
     if (rich && live && v.z > 0.1 && twWave > 0.84) {
       const fPulse = (twWave - 0.84) / 0.16
-      ctx.strokeStyle = mixHex(v.color, '#ffffff', 0.4)
+      ctx.strokeStyle = mixHex(vCol, '#ffffff', 0.4)
       ctx.lineWidth = 0.8
       ctx.globalAlpha = 0.55 * (1 - fPulse) * sysDim
       ctx.beginPath()
@@ -638,6 +679,97 @@ function renderShellHalf(
       ctx.stroke()
     }
   }
+
+  if (!isBack && live && pull) {
+    const nx = -pull.uy
+    const ny = pull.ux
+    const startR = shell.r * 0.78
+    const endR = shell.r * (1.12 + 0.36 * pull.strength)
+    const sparkDim = Math.max(0.75, sysDim)
+    for (let i = 0; i < 5; i++) {
+      const ph = ((T * 0.85 + i * 0.2) % 1 + 1) % 1
+      const dist = startR + (endR - startR) * ph
+      const lat = (i % 2 === 0 ? 1 : -1) * (0.08 + (i % 3) * 0.08) * shell.r * (1 - ph)
+      const sx = cx + pull.ux * dist + nx * lat
+      const sy = cy + pull.uy * dist + ny * lat
+      blit(ctx, pinS(i % 2 === 0 ? pullAccent : brandPrimary, dpr), sx, sy, 8.5 * k, clamp((1 - ph * 0.45) * 0.78 * sparkDim, 0, 1))
+    }
+  }
+}
+
+function renderSiphonAccretion(
+  ctx: CanvasRenderingContext2D,
+  state: NeuralRenderState,
+  T: number,
+  live: boolean,
+  rich: boolean,
+  dpr: number,
+  sysDim: number,
+): void {
+  const siphon = state.siphonIn
+  if (!siphon || siphon.strength <= 0) return
+  const { cx, cy, k, model: { shell } } = state
+  const { strength, accent } = siphon
+
+  ctx.save()
+  ctx.globalCompositeOperation = 'lighter'
+
+  const pulseSz = (70 + (live ? Math.sin(T * 2.2) * 6 : 0)) * k
+  blit(ctx, glowS(NEURAL_PALETTE.call, dpr), cx, cy, pulseSz, clamp(0.36 * strength * sysDim, 0, 1))
+
+  const rings = [
+    [Math.max(22 * k, shell.r * 0.85), 0.36, 0.46, 0.72, NEURAL_PALETTE.call, 0.42],
+    [Math.max(28 * k, shell.r * 1.06), -0.44, 0.56, -0.94, accent, 0.34],
+    [Math.max(34 * k, shell.r * 1.24), 0.92, 0.42, 0.58, NEURAL_PALETTE.run, 0.24],
+  ] as const
+  for (const [r, tilt0, sq, spin, col, alpha] of rings) {
+    ctx.save()
+    ctx.translate(cx, cy)
+    ctx.rotate(tilt0 + (live ? T * spin : spin * 0.4))
+    ctx.scale(1, sq)
+    ctx.strokeStyle = col
+    ctx.lineWidth = 1.05 * k
+    ctx.globalAlpha = clamp(alpha * strength * sysDim, 0, 1)
+    ctx.beginPath()
+    ctx.arc(0, 0, r, 0, TAU)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  const rOuter = Math.max(36 * k, shell.r * 1.32)
+  const rInner = Math.max(10 * k, shell.r * 0.36)
+  const moteCount = rich ? 14 : 8
+  ctx.lineCap = 'round'
+  for (let i = 0; i < moteCount; i++) {
+    const spiral = live ? ((T * (0.48 + (i % 4) * 0.14) + i * 0.23) % 1 + 1) % 1 : (0.2 + (i * 0.13) % 0.7)
+    const r = rOuter + (rInner - rOuter) * spiral
+    const dir = i % 2 === 0 ? 1 : -1
+    const ang = i * 2.39996 + (live ? T * (dir > 0 ? 1.85 : -1.65) : 0) + spiral * 2.4
+    const tilt = ((i % 3) - 1) * 0.48
+    const sq = 0.52 + (i % 2) * 0.16
+    const cosT = Math.cos(tilt), sinT = Math.sin(tilt)
+    const px = Math.cos(ang) * r, py = Math.sin(ang) * r * sq
+    const mx = cx + px * cosT - py * sinT
+    const my = cy + px * sinT + py * cosT
+    const angTail = ang - dir * 0.34
+    const rTail = r + 6 * k
+    const tx0 = Math.cos(angTail) * rTail, ty0 = Math.sin(angTail) * rTail * sq
+    const tx = cx + tx0 * cosT - ty0 * sinT
+    const ty = cy + tx0 * sinT + ty0 * cosT
+    const col = i % 3 === 0 ? NEURAL_PALETTE.call : i % 3 === 1 ? accent : NEURAL_PALETTE.run
+    const fade = Math.sin(spiral * Math.PI) * strength * sysDim
+    if (fade <= 0.02) continue
+    ctx.strokeStyle = col
+    ctx.lineWidth = 1.15 * k
+    ctx.globalAlpha = clamp(0.45 * fade, 0, 1)
+    ctx.beginPath()
+    ctx.moveTo(tx, ty)
+    ctx.lineTo(mx, my)
+    ctx.stroke()
+    blit(ctx, pinS(col, dpr), mx, my, (9 + (1 - spiral) * 4) * k, clamp(0.92 * fade, 0, 1))
+  }
+
+  ctx.restore()
 }
 
 function renderLeadCore(
@@ -1352,7 +1484,7 @@ export function drawBrandNodeGlyph(
   ctx.restore()
 }
 
-/** Draw a rotating double Pin-Lock reticle around a borrowed sub-agent attracted to a new Lead. */
+/** Draw a rotating Dual-Tone Split Pin-Lock reticle around a borrowed sub-agent shared between Origin and Caller Leads. */
 export function drawPinLockReticle(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -1363,29 +1495,35 @@ export function drawPinLockReticle(
   T: number,
   live: boolean,
   alpha: number,
+  originColor?: string,
 ): void {
   const rInner = radius + 4.2
-  const rOuter = radius + 7.2
-  const rot1 = live ? T * 1.45 : 0.45
-  const rot2 = live ? -T * 1.1 : -0.35
+  const rOuter = radius + 7.4
+  const rot1 = live ? T * 1.15 : 0.45
+  const rot2 = live ? -T * 0.85 : -0.35
+  const lineageCol = originColor ?? secondary
 
   ctx.save()
   ctx.globalCompositeOperation = 'lighter'
   ctx.lineCap = 'round'
 
   ctx.strokeStyle = primary
-  ctx.lineWidth = 1.2
-  ctx.globalAlpha = 0.86 * alpha
-  for (let i = 0; i < 2; i++) {
-    const a0 = rot1 + i * Math.PI
-    ctx.beginPath()
-    ctx.arc(x, y, rInner, a0, a0 + 1.18)
-    ctx.stroke()
-  }
+  ctx.lineWidth = 1.45
+  ctx.globalAlpha = 0.9 * alpha
+  ctx.beginPath()
+  ctx.arc(x, y, rInner, rot1, rot1 + 1.72)
+  ctx.stroke()
+
+  ctx.strokeStyle = lineageCol
+  ctx.lineWidth = 1.45
+  ctx.globalAlpha = 0.84 * alpha
+  ctx.beginPath()
+  ctx.arc(x, y, rInner, rot1 + Math.PI, rot1 + Math.PI + 1.72)
+  ctx.stroke()
 
   ctx.strokeStyle = secondary
   ctx.lineWidth = 0.85
-  ctx.globalAlpha = 0.64 * alpha
+  ctx.globalAlpha = 0.62 * alpha
   for (let i = 0; i < 3; i++) {
     const a0 = rot2 + (i * TAU) / 3
     ctx.beginPath()
@@ -1770,6 +1908,7 @@ export function renderNeuralFrame(
   renderShellHalf(ctx, state, T, live, rich, fam, focusId, dpr, sysDim, 'back')
   renderLeadCore(ctx, state, T, live, fam, dpr, sysDim)
   renderShellHalf(ctx, state, T, live, rich, fam, focusId, dpr, sysDim, 'front')
+  renderSiphonAccretion(ctx, state, T, live, rich, dpr, sysDim)
   renderOuterOrbitalTracks(ctx, state, T, live, sysDim, 'front', opts?.hiddenNodeIds)
   renderOuterPass(ctx, state, T, live, rich, hoverId, selectedId, dimN, dimL, dpr, 'front', opts?.hiddenNodeIds)
 

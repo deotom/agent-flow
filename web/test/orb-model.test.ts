@@ -291,6 +291,9 @@ describe('the unified Orb graph', () => {
     const runnerPoint = scene.byId.get('t3:a\0a-run')!
     const leadA = scene.byId.get('t3:a\0lead')!
     assert.equal(runnerPoint.pinnedBy, leadPoint, 'borrowed worker must be pinned toward borrowing Lead')
+    assert.equal(runnerPoint.pinnedOriginLead, leadA, 'borrowed worker must anchor lineage port to Origin Lead')
+    assert.equal(leadPoint.siphonRole, 'active-caller', 'borrowing Lead must be flagged active-caller')
+    assert.equal(leadA.siphonRole, 'dormant-origin', 'idle Origin lending its only working child must be flagged dormant-origin')
 
     const twoOrbGraph = buildOrbGraph({
       't3:two': team(
@@ -389,6 +392,26 @@ describe('the unified Orb graph', () => {
       drawOrbConstellation(ctx, scene, 2.5, 't3:a\0a-run', 2, 0.1, -0.1, bursts)
       assert.equal(liveGradients, 0, 'drawOrbConstellation must not allocate per-frame gradients once sprites are cached')
       assert.equal(maxShadowBlur, 0, 'drawOrbConstellation must never set shadowBlur')
+
+      // Bidirectional reversed Orb cross-link (borrowed sub-agent sends back to borrowing New Lead)
+      const revCross = [{ fromSessionId: 't3:a', fromAgentId: 'a-run', toSessionId: 't3:b', toAgentId: 'lead', kind: 'send' as const, updatedAt: 20 }]
+      const revGraph = buildOrbGraph({
+        't3:a': { ...teamA, crossLinks: revCross },
+        't3:b': { ...otherTeam, crossLinks: revCross },
+      })!
+      const revScene = layoutOrbConstellation(revGraph.agents, revGraph.crossLinks)
+      const revRunner = revScene.byId.get('t3:a\0a-run')!
+      const revLeadA = revScene.byId.get('t3:a\0lead')!
+      const revLeadB = revScene.byId.get('t3:b\0lead')!
+      assert.equal(revRunner.pinnedBy, revLeadB, 'reversed Orb crossLink must pin shared worker to borrowing New Lead')
+      assert.equal(revRunner.pinnedOriginLead, revLeadA, 'reversed Orb crossLink must anchor Origin Port to Origin Lead')
+      assert.equal(revLeadB.siphonRole, 'active-caller')
+      assert.equal(revLeadA.siphonRole, 'dormant-origin')
+      liveGradients = 0
+      maxShadowBlur = 0
+      drawOrbConstellation(ctx, revScene, 2.0, 't3:a\0a-run', 2, 0.1, -0.1, bursts)
+      assert.equal(liveGradients, 0)
+      assert.equal(maxShadowBlur, 0)
     } finally {
       clearNeuralSpriteCaches()
       if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document

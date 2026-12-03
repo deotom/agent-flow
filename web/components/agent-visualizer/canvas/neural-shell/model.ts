@@ -651,6 +651,8 @@ export function layoutNeuralScene(
     merges: sameSession ? prev!.merges : [],
     emerges: sameSession ? prev!.emerges : [],
     leadEffects: sameSession ? [...prev!.leadEffects] : [],
+    tidalPull: null,
+    siphonIn: null,
   }
 
   updateNeuralOrbits(state, STILL_T, false)
