@@ -232,8 +232,46 @@ poll(): void {
         SELECT NULL, thread_id, run_id, provider_thread_id, type, NULL, NULL, '{}',
           COUNT(*), json_group_array(updated_at) FROM relevant WHERE active IS NOT 1
         GROUP BY thread_id, run_id, provider_thread_id, type`).all(...latestPairs)
+      const runsByThread = new Map<string, T3Row[]>()
+      for (const run of runs) {
+        const id = String(run.thread_id)
+        const list = runsByThread.get(id)
+        if (list) list.push(run)
+        else runsByThread.set(id, [run])
+      }
+      const crossChildIds = new Set(subagents.map(row => String(row.child_thread_id || '')).filter(Boolean))
+      const crossRunSet = new Map<string, [string, string]>()
+      const activeStatuses = new Set(['running', 'starting', 'queued', 'pending', 'in_progress'])
+      for (const [id, list] of runsByThread) {
+        list.sort((a, b) => Number(b.ordinal) - Number(a.ordinal))
+        const activeRun = list.find(run => activeStatuses.has(String(run.status || '')))
+        if (activeRun) crossRunSet.set(`${id}\0${String(activeRun.run_id)}`, [id, String(activeRun.run_id)])
+        const top = crossChildIds.has(id) ? 0 : activeRun ? 2 : 1
+        for (const run of list.slice(0, top)) crossRunSet.set(`${id}\0${String(run.run_id)}`, [id, String(run.run_id)])
+      }
+      const crossPairList = [...crossRunSet.values()]
+      let crossCalls: T3Row[] = []
+      if (crossPairList.length > 0) {
+        try {
+          crossCalls = db.prepare(`WITH cross_runs(thread_id, run_id) AS (
+            VALUES ${crossPairList.map(() => '(?,?)').join(',')})
+            SELECT x.thread_id, json_extract(x.payload_json, '$.toolName') AS tool_name,
+              json_extract(x.payload_json, '$.input.threadId') AS target_thread_id, x.updated_at
+            FROM orchestration_v2_projection_turn_items x
+            JOIN cross_runs cr ON cr.thread_id = x.thread_id AND cr.run_id = x.run_id
+            WHERE x.type IN ('dynamic_tool', 'mcp_tool_call')
+              AND (json_extract(x.payload_json, '$.toolName') LIKE '%t3_thread_send%'
+                OR json_extract(x.payload_json, '$.toolName') LIKE '%t3_thread_read%'
+                OR json_extract(x.payload_json, '$.toolName') LIKE '%t3_thread_wait%')
+              AND json_extract(x.payload_json, '$.input.threadId') IS NOT NULL`)
+            .all(...crossPairList.flat())
+        } catch {
+          crossCalls = []
+        }
+      }
       advanceTiming?.('projectMs')
-      const projection: T3Projection = { projects, threads, subagents, runs, providerThreads, requests, items, nodes }
+      const projection: T3Projection = { projects, threads, subagents, runs, providerThreads, requests, items, nodes,
+        ...(crossCalls.length ? { crossCalls } : {}) }
       // Compare the complete freshly read input, not file timestamps or an
       // inferred source revision. All SQLite and optional reply reads still run.
       const projectionFingerprint = JSON.stringify(projection)

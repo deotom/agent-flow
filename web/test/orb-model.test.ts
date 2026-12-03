@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { ORB_MAX_DOTS, orbSummary, pickOrbTeam } from '../lib/orb-model'
+import { ORB_MAX_DOTS, buildOrbGraph, orbOverview, orbSummary, pickOrbTeam } from '../lib/orb-model'
+import { drawOrbConstellation, hitOrbConstellation, layoutOrbConstellation, stepOrbConstellation } from '../components/orb/orb-constellation'
+import { clearNeuralSpriteCaches } from '../components/agent-visualizer/canvas/neural-shell/sprites'
 import { teamSnapshotsIn } from '../hooks/use-team-feed'
 import type { TeamActivity, TeamAgentRow, TeamSnapshot, TeamTaskRow } from '../lib/team-types'
 
@@ -188,5 +190,209 @@ describe('teamSnapshotsIn extracts T3 team snapshots from relay messages', () =>
       { type: 'agent-event', event: { type: 'session_snapshot', sessionId: 't3:x', payload: { source: 't3', team: { sessionId: 't3:x', agents: 'nope' } } } },
     ]
     for (const message of malformed) assert.deepEqual(teamSnapshotsIn(message), [], JSON.stringify(message))
+  })
+})
+
+describe('orbOverview multi-team constellation', () => {
+  it('pulls cross-linked partners alongside busy teams, deduplicates crossEdges, and caps top dots at ORB_MAX_DOTS', () => {
+    const busyWorkers = Array.from({ length: 10 }, (_, i) => agent(`w${i}`, { startedAt: i + 2 }))
+    const cross = [
+      { fromSessionId: 't3:b', fromAgentId: 'lead', toSessionId: 't3:a', toAgentId: 'a-worker', kind: 'read' as const, updatedAt: 5 },
+      { fromSessionId: 't3:b', fromAgentId: 'lead', toSessionId: 't3:a', toAgentId: 'a-worker', kind: 'send' as const, updatedAt: 10 },
+    ]
+    const teamIdlePartner = team(
+      [lead({ status: 'idle' }), agent('a-worker', { status: 'done' })],
+      [task('a-worker', { delivery: 'received' })],
+      { sessionId: 't3:a', title: 'Owner Lead', active: false, updatedAt: 50, crossLinks: cross },
+    )
+    const teamActive = team(
+      [lead({ status: 'thinking' }), ...busyWorkers],
+      [],
+      { sessionId: 't3:b', title: 'New Handoff', active: true, updatedAt: 100, crossLinks: cross },
+    )
+    const teamFailedWait = team(
+      [lead({ status: 'running' }), agent('f', { status: 'failed' }), agent('ask', { status: 'waiting_approval' })],
+      [],
+      { sessionId: 't3:c', title: 'Ask Team', active: true, updatedAt: 80 },
+    )
+    const overview = orbOverview(
+      { 't3:a': teamIdlePartner, 't3:b': teamActive, 't3:c': teamFailedWait },
+      null,
+    )
+    assert.equal(overview.teams.length, 3)
+    assert.equal(overview.workingTeams, 2)
+    assert.equal(overview.totalWorkingWorkers, 10)
+    assert.equal(overview.alert, 'waiting')
+    assert.equal(overview.dots.length, ORB_MAX_DOTS)
+    assert.ok(overview.overflow > 0)
+    assert.deepEqual(overview.crossEdges, [{ fromSessionId: 't3:b', toSessionId: 't3:a', kind: 'send' }])
+    assert.equal(overview.busy, true)
+  })
+
+  it('keeps busy false on all-idle fallback while showing recent teams for 0 FPS idle gating', () => {
+    const idleA = team([lead({ status: 'idle' })], [], { sessionId: 't3:a', title: 'Idle A', active: false, updatedAt: 10 })
+    const idleB = team([lead({ status: 'idle' })], [], { sessionId: 't3:b', title: 'Idle B', active: false, updatedAt: 20 })
+    const overview = orbOverview({ 't3:a': idleA, 't3:b': idleB }, null)
+    assert.equal(overview.teams.length, 2)
+    assert.equal(overview.busy, false)
+    assert.equal(overview.workingTeams, 0)
+  })
+
+  it('mirrors single-team orbSummary when one team is present', () => {
+    const solo = team([lead({ status: 'thinking' }), agent('w1')], [], { sessionId: 't3:solo', title: 'Solo' })
+    const sum = orbSummary(solo)
+    const over = orbOverview({ 't3:solo': solo }, 't3:solo')
+    assert.equal(over.teams.length, 1)
+    assert.equal(over.line, sum.line)
+    assert.equal(over.busy, sum.busy)
+    assert.deepEqual(over.dots, sum.dots)
+  })
+})
+
+describe('the unified Orb graph', () => {
+  it('keeps every session lead, worker, and scoped crossLinks; builds 3D shell + orbits with zero live gradients', () => {
+    assert.equal(buildOrbGraph({}), null)
+
+    const settledMany = Array.from({ length: 45 }, (_, i) => agent(`s${i}`, { status: 'done', runtime: i % 2 === 0 ? 'claude' : 'codex' }))
+    const settledTasks = settledMany.map(a => task(a.id, { delivery: 'received' }))
+    const cross = [
+      { fromSessionId: 't3:b', fromAgentId: 'lead', toSessionId: 't3:a', toAgentId: 'a-run', kind: 'read' as const, updatedAt: 5 },
+      { fromSessionId: 't3:b', fromAgentId: 'lead', toSessionId: 't3:a', toAgentId: 'a-run', kind: 'send' as const, updatedAt: 12 },
+    ]
+    const teamA = team(
+      [lead({ status: 'idle' }), agent('a-run', { status: 'running' }), agent('a-fail', { status: 'failed' }), ...settledMany],
+      [task('a-run', { status: 'working', delivery: 'none' }), task('a-fail', { status: 'failed', delivery: 'none' }), ...settledTasks],
+      { sessionId: 't3:a', title: 'Team A', active: true, updatedAt: 20, crossLinks: cross },
+    )
+    const otherTeam = team(
+      [lead({ status: 'idle', runtime: 'gemini' }), agent('a-run', { status: 'idle' }),
+        agent('nested', { parentId: 'a-run', status: 'idle' }), agent('orphan', { parentId: 'missing', status: 'done' })],
+      [],
+      { sessionId: 't3:b', title: 'Team B', active: false, updatedAt: 30, crossLinks: cross },
+    )
+    const graph = buildOrbGraph({ 't3:a': teamA, 't3:b': otherTeam })!
+    assert.deepEqual(graph.agents.filter(a => a.role === 'lead').map(a => a.id), ['t3:a\0lead', 't3:b\0lead'])
+    assert.deepEqual(graph.crossLinks, [{ fromId: 't3:b\0lead', toId: 't3:a\0a-run', kind: 'send' }])
+
+    const workers = graph.agents.filter(a => a.role === 'worker')
+    assert.equal(workers.length, 50)
+    assert.equal(workers.find(a => a.id === 't3:a\0a-run')?.parentId, 't3:a\0lead')
+    assert.equal(workers.find(a => a.id === 't3:b\0a-run')?.parentId, 't3:b\0lead')
+    assert.equal(workers.find(a => a.id === 't3:b\0nested')?.parentId, 't3:b\0a-run')
+    assert.equal(workers.find(a => a.id === 't3:b\0orphan')?.parentId, 't3:b\0lead')
+
+    const scene = layoutOrbConstellation(graph.agents, graph.crossLinks)
+    assert.equal(scene.links.length, 50)
+    assert.equal(scene.crossEdges.length, 1)
+    assert.ok(scene.shellWorkers.some(v => v.z < -0.15) && scene.shellWorkers.some(v => v.z > 0.15), '3D shell must span back and front Z hemispheres')
+
+    const leadPoint = scene.byId.get('t3:b\0lead')!
+    const workerPoint = scene.byId.get('t3:b\0nested')!
+    const runnerPoint = scene.byId.get('t3:a\0a-run')!
+    const leadA = scene.byId.get('t3:a\0lead')!
+    assert.equal(runnerPoint.pinnedBy, leadPoint, 'borrowed worker must be pinned toward borrowing Lead')
+
+    const twoOrbGraph = buildOrbGraph({
+      't3:two': team(
+        [lead(), agent('w0', { status: 'running' }), agent('w1', { status: 'thinking' })],
+        [task('w0', { status: 'working', delivery: 'none' }), task('w1', { status: 'working', delivery: 'none' })],
+        { sessionId: 't3:two', title: 'Two Orb', active: true, updatedAt: 40 },
+      ),
+    })!
+    const twoOrbScene = layoutOrbConstellation(twoOrbGraph.agents, twoOrbGraph.crossLinks)
+    assert.equal(twoOrbScene.orbitWorkers.length, 2)
+    const [o0, o1] = twoOrbScene.orbitWorkers
+    assert.ok(Math.abs(o0.orbitF - o1.orbitF) >= 0.14, '2 active Orb sub-agents must occupy distinct orbital radii')
+    const orbDiffY = Math.abs(o0.orbitIncY - o1.orbitIncY)
+    assert.ok(Math.min(orbDiffY, Math.PI - orbDiffY) >= 0.8, '2 active Orb sub-agents must separate orbital roll angles')
+    assert.ok(Math.hypot(leadPoint.x, leadPoint.y) < Math.hypot(workerPoint.x, workerPoint.y))
+    assert.ok(Math.hypot(leadPoint.x, leadPoint.y) < Math.hypot(runnerPoint.x, runnerPoint.y))
+    assert.equal(hitOrbConstellation(scene, leadPoint.x, leadPoint.y)?.id, 't3:b\0lead')
+    const workerHit = hitOrbConstellation(scene, workerPoint.x, workerPoint.y)
+    assert.ok(workerHit, 'back-hemisphere shell coordinate must resolve to a foreground or self node')
+    assert.ok(scene.byId.get(workerHit.id)!.z >= workerPoint.z, 'front-first 3D hit must prefer foreground nodes')
+    const frontShell = scene.shellWorkers.find(
+      v => v.z >= 0.2 &&
+        v.pinnedBy == null &&
+        Math.hypot(runnerPoint.x - v.x, runnerPoint.y - v.y) > 14 &&
+        !scene.orbitWorkers.some(o => Math.hypot(o.x - v.x, o.y - v.y) < 14) &&
+        !scene.shellWorkers.some(s => s !== v && s.z > v.z && Math.hypot(s.x - v.x, s.y - v.y) < 14),
+    )
+    assert.ok(frontShell, 'expected an unoccluded front-hemisphere shell worker')
+    assert.equal(hitOrbConstellation(scene, frontShell.x, frontShell.y)?.id, frontShell.agent.id)
+    assert.equal(hitOrbConstellation(scene, runnerPoint.x, runnerPoint.y)?.id, 't3:a\0a-run')
+
+    const idleLeads = [leadA, leadPoint]
+    stepOrbConstellation(scene, 1)
+    const offsets = idleLeads.map(({ x, y, homeX, homeY }) => [x - homeX, y - homeY])
+    assert.ok(offsets.every(([x, y]) => Math.hypot(x, y) > 0))
+    assert.notDeepEqual(offsets[0], offsets[1])
+    assert.ok(Math.hypot(runnerPoint.x - runnerPoint.homeX, runnerPoint.y - runnerPoint.homeY) > 0.5)
+    stepOrbConstellation(scene, null)
+    assert.ok(idleLeads.every(l => l.x === l.homeX && l.y === l.homeY))
+    assert.equal(workerPoint.x, workerPoint.homeX)
+    assert.equal(runnerPoint.x, runnerPoint.homeX)
+
+    // Front-first 3D hit priority when two orbit workers overlap in 2D
+    const backOrb = scene.orbitWorkers[0]
+    const frontOrb = scene.orbitWorkers[1]
+    backOrb.x = 40; backOrb.y = -40; backOrb.z = -0.8; backOrb.orbitScale = 0.72
+    frontOrb.x = 41; frontOrb.y = -40; frontOrb.z = 0.85; frontOrb.orbitScale = 1.18
+    assert.equal(hitOrbConstellation(scene, 40.5, -40)?.id, frontOrb.agent.id)
+
+    // Draw constellation on mock canvas and enforce 0 live gradients and 0 shadowBlur
+    let liveGradients = 0
+    let maxShadowBlur = 0
+    const mockCtx = () => {
+      const target: Record<string, unknown> = {
+        fillStyle: '#000',
+        strokeStyle: '#000',
+        globalAlpha: 1,
+        lineWidth: 1,
+        lineCap: 'butt',
+        font: '11px sans-serif',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        globalCompositeOperation: 'source-over',
+        measureText: (txt: string) => ({ width: txt.length * 6 }),
+        createLinearGradient: () => { liveGradients++; return { addColorStop() {} } },
+        createRadialGradient: () => { liveGradients++; return { addColorStop() {} } },
+      }
+      let blur = 0
+      Object.defineProperty(target, 'shadowBlur', {
+        get: () => blur,
+        set: (v: number) => { blur = v; if (v > maxShadowBlur) maxShadowBlur = v },
+      })
+      return new Proxy(target, {
+        get(o, p) { return p in o ? o[p as string] : () => {} },
+        set(o, p, v) { o[p as string] = v; return true },
+      }) as unknown as CanvasRenderingContext2D
+    }
+
+    const prevDoc = (globalThis as { document?: unknown }).document
+    clearNeuralSpriteCaches()
+    ;(globalThis as { document?: unknown }).document = {
+      createElement: () => ({ width: 0, height: 0, getContext: () => mockCtx() }),
+    }
+    try {
+      const ctx = mockCtx()
+      const bursts = [
+        { leadId: 't3:a\0lead', effect: { kind: 'ignite' as const, p: 0.25, color: '#f0b356', accent: '#4de0d2', seed: 0.2 } },
+        { leadId: 't3:b\0lead', effect: { kind: 'complete' as const, p: 0.62, color: '#f7dca0', accent: '#4de0d2', seed: 0.5 } },
+        { leadId: 't3:b\0lead', effect: { kind: 'fail' as const, p: 0.35, color: '#f06f77', accent: '#ffb338', seed: 0.7 } },
+      ]
+      // Reset counters so only live drawOrbConstellation calls (outside initial sprite caches) are counted for gradients
+      const spriteFirst = mockCtx()
+      drawOrbConstellation(spriteFirst, scene, 1.5, 't3:a\0a-run', 2, 0.1, -0.1, bursts)
+      liveGradients = 0
+      maxShadowBlur = 0
+      drawOrbConstellation(ctx, scene, 2.5, 't3:a\0a-run', 2, 0.1, -0.1, bursts)
+      assert.equal(liveGradients, 0, 'drawOrbConstellation must not allocate per-frame gradients once sprites are cached')
+      assert.equal(maxShadowBlur, 0, 'drawOrbConstellation must never set shadowBlur')
+    } finally {
+      clearNeuralSpriteCaches()
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document
+      else (globalThis as { document?: unknown }).document = prevDoc
+    }
   })
 })

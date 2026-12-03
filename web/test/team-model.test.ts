@@ -196,3 +196,18 @@ describe('reused worker jobs',()=>{
   assert.equal(view.rows.find(r=>r.agent.id==='worker')!.task?.id,'current')
  })
 })
+
+describe('idle worker scope filtering', () => {
+  it('hides idle leaf workers from active scope while retaining idle parents of active children', () => {
+    const snap = team([
+      lead(),
+      agent('idle-leaf', { status: 'idle' }),
+      agent('idle-sublead', { status: 'idle' }),
+      agent('active-child', { parentId: 'idle-sublead', status: 'thinking' }),
+    ], [])
+    const activeIds = buildTeamView(snap, 'active').rows.map(r => r.agent.id)
+    assert.deepEqual(activeIds, ['lead', 'idle-sublead', 'active-child'])
+    const allIds = buildTeamView(snap, 'session').rows.map(r => r.agent.id)
+    assert.deepEqual(allIds, ['lead', 'idle-leaf', 'idle-sublead', 'active-child'])
+  })
+})

@@ -2,7 +2,29 @@
 const fs=require('node:fs')
 const path=require('node:path')
 const crypto=require('node:crypto')
+const {execFileSync}=require('node:child_process')
 const {packageArtifactPaths,resolvePackageOutput}=require('./artifact-policy.cjs')
+
+function isLockError(error){
+ for(let cur=error;cur&&typeof cur==='object';cur=cur.cause){
+  if(cur.code==='EPERM'||cur.code==='EBUSY')return true
+ }
+ return false
+}
+function defaultStopRunningApp(){
+ if(process.platform!=='win32')return
+ try{
+  execFileSync('taskkill',['/F','/IM','Agent Flow.exe'],{stdio:'pipe'})
+ }catch(error){
+  // taskkill exits 128 when Agent Flow.exe is not currently running.
+  if(error&&typeof error==='object'&&error.status===128)return
+  const text=`${error?.stderr??''}${error?.stdout??''}${error?.message??''}`
+  if(/not found|no running instance/i.test(text))return
+  throw error
+ }
+ const waitUntil=Date.now()+450
+ while(Date.now()<waitUntil){/* Allow Windows handle release before replacing app.asar. */}
+}
 
 function assertNoLinks(target){
  const parsed=path.parse(target);let current=parsed.root
@@ -27,8 +49,8 @@ async function hashFile(file){
 async function verify(file,expected){if(await hashFile(file)!==expected)throw new Error(`ASAR hash verification failed: ${file}`)}
 async function removePending(file){try{await fs.promises.unlink(file)}catch(error){if(error.code!=='ENOENT')throw error}}
 
-/** Parent must close the installed app first. Copies ASAR only; never Electron binaries or historical folders. */
-async function installCandidateAsar({repoRoot,candidateOutput}){
+/** Parent must close the installed app first, or pass stopRunning=true (--stop-running). Copies ASAR only; never Electron binaries or historical folders. */
+async function installCandidateAsar({repoRoot,candidateOutput,stopRunning=false,stopApp=defaultStopRunningApp}){
  const p=packageArtifactPaths(repoRoot),output=resolvePackageOutput({repoRoot,output:candidateOutput})
  const asar=directory=>path.join(directory,'Agent Flow-win32-x64','resources','app.asar')
  const candidateAsar=asar(output),canonicalAsar=asar(p.canonical),rollbackAsar=asar(p.rollback)
@@ -37,6 +59,7 @@ async function installCandidateAsar({repoRoot,candidateOutput}){
  const paths=[candidateAsar,canonicalAsar,rollbackAsar,manifestPath,backupPending,manifestPending]
  for(const file of paths)assertNoLinks(file)
  requireFile(candidateAsar,'candidate');requireFile(canonicalAsar,'installed')
+ if(stopRunning)await stopApp()
  const [candidateHash,previousHash]=await Promise.all([hashFile(candidateAsar),hashFile(canonicalAsar)])
  if(candidateHash===previousHash){
   const rollbackHash=fs.existsSync(rollbackAsar)?(requireFile(rollbackAsar,'rollback'),await hashFile(rollbackAsar)):null
@@ -58,15 +81,21 @@ async function installCandidateAsar({repoRoot,candidateOutput}){
    await fs.promises.copyFile(candidateAsar,canonicalAsar)
    await verify(canonicalAsar,candidateHash)
   }catch(error){
+   const lockHint=isLockError(error)?' Target is locked by a running process; close Agent Flow.exe first or rerun with: node desktop/install-artifacts.cjs --stop-running':''
    try{
     assertNoLinks(rollbackAsar);assertNoLinks(canonicalAsar)
     await verify(rollbackAsar,previousHash)
     await fs.promises.copyFile(rollbackAsar,canonicalAsar)
     await verify(canonicalAsar,previousHash)
-   }catch(restoreError){throw new AggregateError([error,restoreError],`Candidate install and restore failed; verified last-good is at ${rollbackAsar}`)}
-   throw new Error('Candidate install failed; previous installed ASAR restored from verified last-good.',{cause:error})
+   }catch(restoreError){throw new AggregateError([error,restoreError],`Candidate install and restore failed; verified last-good is at ${rollbackAsar}.${lockHint}`)}
+   throw new Error(`Candidate install failed; previous installed ASAR restored from verified last-good.${lockHint}`,{cause:error})
   }
   return {installed:true,candidateAsar,canonicalAsar,rollbackAsar,manifestPath,candidateHash,previousHash,rollbackHash:previousHash}
+ }catch(error){
+  if(isLockError(error)&&!(error instanceof Error&&error.message.includes('--stop-running'))){
+   throw new Error(`Install target locked (${error.code || 'EPERM'}). Close Agent Flow.exe first or rerun with: node desktop/install-artifacts.cjs --stop-running`,{cause:error})
+  }
+  throw error
  }finally{
   // Only this installer's fixed staging files; no historical artifact cleanup.
   for(const file of [backupPending,manifestPending]){assertNoLinks(file);await removePending(file)}
@@ -74,4 +103,4 @@ async function installCandidateAsar({repoRoot,candidateOutput}){
 }
 
 module.exports={installCandidateAsar}
-if(require.main===module)installCandidateAsar({repoRoot:path.resolve(__dirname,'..'),candidateOutput:process.env.AGENT_FLOW_PACKAGE_OUTPUT}).then(result=>console.log(JSON.stringify(result,null,2))).catch(error=>{console.error(error);process.exitCode=1})
+if(require.main===module)installCandidateAsar({repoRoot:path.resolve(__dirname,'..'),candidateOutput:process.env.AGENT_FLOW_PACKAGE_OUTPUT,stopRunning:process.argv.includes('--stop-running')}).then(result=>console.log(JSON.stringify(result,null,2))).catch(error=>{console.error(error);process.exitCode=1})

@@ -92,6 +92,16 @@ export interface TeamTaskRow {
   updatedAt: number | null
 }
 
+/** Cross-session delegation/relay link inferred from explicit T3 thread tool calls (`t3_thread_send/read/wait`). */
+export interface TeamCrossLink {
+  fromSessionId: string
+  fromAgentId: string
+  toSessionId: string
+  toAgentId: string
+  kind: 'send' | 'read' | 'wait'
+  updatedAt: number
+}
+
 /** payload.team on a session_snapshot with source 't3'. */
 export interface TeamSnapshot {
   sessionId: string
@@ -104,6 +114,8 @@ export interface TeamSnapshot {
   updatedAt: number | null
   agents: TeamAgentRow[]
   tasks: TeamTaskRow[]
+  /** Present only when this team interacts directly with an agent in another root T3 session. */
+  crossLinks?: TeamCrossLink[]
 }
 
 /** Result of the adapter's latest read. Sent after every poll, not only on change. */

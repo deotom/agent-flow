@@ -2,6 +2,7 @@ import { it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { readLiveViewMode, writeLiveViewMode } from '../lib/viewer-preferences'
 import type { TeamSnapshot } from '../lib/team-types'
 import { OfficeAvatarPortrait } from '../components/agent-visualizer/office/office-avatar-portrait'
 import { officeAppearance } from '../lib/office-model'
@@ -172,6 +173,54 @@ it('renders Board Live multi-active-session view by default when multiple sessio
   // Single-session renders cleanly without multi-session Board HUD chrome.
   const singleHtml = renderToStaticMarkup(<TeamWorkspace {...props} widget pane="board" />)
   assert.doesNotMatch(singleHtml, /class="af-board-hud"/)
+ } finally {
+  if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument)
+  else Reflect.deleteProperty(globalThis, 'document')
+ }
+})
+
+it('includes cross-linked partners in Board Live, renders collapse toggles & relay badges, and persists Live/Focus preference', () => {
+ const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+ Object.defineProperty(globalThis, 'document', { configurable: true, value: { documentElement: { dataset: { agentFlowHost: 'desktop' } } } })
+ try {
+  const link = { fromSessionId: 'sNew', fromAgentId: 'lead', toSessionId: 'sOld', toAgentId: 'slice', kind: 'send' as const, updatedAt: 42 }
+  const oldOwner: TeamSnapshot = {
+   sessionId: 'sOld', title: 'Old Handoff Owner', project: 'quick-vendor', active: false, updatedAt: 10, tasks: [], crossLinks: [link],
+   agents: [
+    { id: 'lead', parentId: null, role: 'lead', name: 'Old Lead', runtime: 'claude', model: null, status: 'idle', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 1, updatedAt: 10, completedAt: null },
+    { id: 'slice', parentId: 'lead', role: 'worker', name: 'Slice G', runtime: 'codex', model: null, status: 'idle', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 2, updatedAt: 10, completedAt: 10 },
+   ],
+  }
+  const newLead: TeamSnapshot = {
+   sessionId: 'sNew', title: 'New Handoff Lead', project: 'quick-vendor', active: true, updatedAt: 50, tasks: [], crossLinks: [link],
+   agents: [{ id: 'lead', parentId: null, role: 'lead', name: 'New Lead', runtime: 'claude', model: null, status: 'thinking', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 3, updatedAt: 50, completedAt: null }],
+  }
+  const sessions = [
+   { id: 'sOld', label: 'Old Handoff Owner', status: 'completed' as const, startTime: 1, lastActivityTime: 10 },
+   { id: 'sNew', label: 'New Handoff Lead', status: 'active' as const, startTime: 2, lastActivityTime: 50 },
+  ]
+  const resolved = resolveBoardLiveSessions(sessions, { sOld: oldOwner, sNew: newLead })
+  assert.deepEqual(resolved.entries.map(e => e.session.id), ['sOld', 'sNew'])
+
+  const liveHtml = renderToStaticMarkup(
+   <TeamWorkspace {...props} sessions={sessions} selectedSessionId="sNew" teamSnapshots={{ sOld: oldOwner, sNew: newLead }} widget pane="board" />,
+  )
+  assert.match(liveHtml, /class="af-board-team-toggle"[^>]*aria-expanded="true"/)
+  assert.match(liveHtml, /class="af-board-relay-badge"[^>]*>⇄ Slice G<\/span>/)
+
+  const focusHtml = renderToStaticMarkup(
+   <TeamWorkspace {...props} sessions={sessions} selectedSessionId="sNew" teamSnapshots={{ sOld: oldOwner, sNew: newLead }} widget pane="board" liveViewMode="focus" />,
+  )
+  assert.match(focusHtml, /aria-pressed="false"[^>]*>Live<\/button>/)
+  assert.match(focusHtml, /aria-pressed="true"[^>]*>Focus<\/button>/)
+
+  const store = new Map<string, string>()
+  const fakeStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v) } }
+  assert.equal(readLiveViewMode(fakeStorage), 'live')
+  writeLiveViewMode('focus', fakeStorage)
+  assert.equal(readLiveViewMode(fakeStorage), 'focus')
+  writeLiveViewMode('live', fakeStorage)
+  assert.equal(readLiveViewMode(fakeStorage), 'live')
  } finally {
   if (previousDocument) Object.defineProperty(globalThis, 'document', previousDocument)
   else Reflect.deleteProperty(globalThis, 'document')

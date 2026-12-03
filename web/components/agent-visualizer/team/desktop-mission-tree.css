@@ -258,24 +258,24 @@
 .af-board-live-team { border-bottom: 1px solid #282b22; padding-bottom: 4px; }
 .af-board-live-team:last-child { border-bottom: 0; }
 .af-board-team-head {
-  display: flex; align-items: center; gap: 7px; max-width: 640px; margin: 0 auto; padding: 10px 14px 0;
-  min-width: 0;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; max-width: 640px; margin: 0 auto; padding: 10px 10px 0;
+  min-width: 0; box-sizing: border-box;
 }
 .af-board-team-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: #8f8675; }
 .af-board-team-dot[data-tone="working"] { background: #4fd1c5; }
 .af-board-team-dot[data-tone="waiting"] { background: #ffb45e; }
 .af-board-team-project {
-  flex: none; padding: 1px 6px; border-radius: 4px; background: rgba(124, 200, 214, .12);
+  flex: none; padding: 1px 5px; border-radius: 4px; background: rgba(124, 200, 214, .12);
   border: 1px solid rgba(124, 200, 214, .28); color: #9ee0ec;
-  font: 600 9.5px/1.3 "Cascadia Mono", Consolas, monospace; max-width: 115px;
+  font: 600 9.5px/1.3 "Cascadia Mono", Consolas, monospace; max-width: 84px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .af-board-team-title {
-  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1 1 80px; min-width: 40px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 12px; font-weight: 650; color: var(--af-gold, #eebd76);
 }
 .af-board-team-meta {
-  flex: none; font: 600 10px/1 "Cascadia Mono", Consolas, monospace; color: var(--af-muted, #c6b89f);
+  flex: none; font: 600 9.5px/1 "Cascadia Mono", Consolas, monospace; color: var(--af-muted, #c6b89f);
 }
 .jv-root button.af-board-team-focus {
   flex: none; padding: 2px 7px; border-radius: 5px; border: 1px solid #3c3a2e;
@@ -283,5 +283,19 @@
   cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
 }
 .jv-root button.af-board-team-focus:hover { border-color: rgba(238, 189, 118, .6); background: #2d3025; color: #f3e8d2; }
+.jv-root button.af-board-team-toggle {
+  flex: none; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 5px; border: 1px solid #31342a; background: #1a1d17; color: #c6b89f;
+  font: 700 11px/1 "Segoe UI", system-ui, sans-serif; cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.jv-root button.af-board-team-toggle:hover { border-color: rgba(238, 189, 118, .55); background: #252820; color: #f3e8d2; }
+.af-board-relay-badge {
+  flex: none; padding: 1px 5px; border-radius: 4px; background: rgba(244, 190, 98, .12);
+  border: 1px solid rgba(244, 190, 98, .35); color: #f7dca0;
+  font: 600 9.5px/1.3 "Cascadia Mono", Consolas, monospace; max-width: 96px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.af-board-live-team[data-collapsed="true"] .af-board-team-head { padding-bottom: 8px; }
 .af-board-alert-team { color: var(--af-muted); font-weight: 500; }
 .af-board-live-scroll [data-flow-node] { scroll-margin: 46px 18px 18px; }

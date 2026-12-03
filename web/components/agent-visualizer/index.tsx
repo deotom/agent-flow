@@ -41,6 +41,7 @@ import { canSendPrompts } from '@/lib/desktop-actions'
 import { modelChoices } from '@/lib/prompt-model'
 import type { TeamScope } from '@/lib/team-model'
 import { parseOfficePane } from '@/lib/office-motion'
+import { LIVE_VIEW_MODE_STORAGE_KEY, readLiveViewMode, writeLiveViewMode, type LiveViewMode } from '@/lib/viewer-preferences'
 
 export function AgentVisualizer({ desktopWidget = false }: { desktopWidget?: boolean } = {}) {
   const bridge = useVSCodeBridge()
@@ -54,6 +55,27 @@ export function AgentVisualizer({ desktopWidget = false }: { desktopWidget?: boo
   const [teamScope, setTeamScope] = useState<TeamScope>('active')
   const [teamPane, setTeamPane] = useState<TeamPane>(() => { try { return parseOfficePane(localStorage.getItem('agent-flow-team-pane')) } catch { return 'board' } })
   useEffect(() => { try { localStorage.setItem('agent-flow-team-pane', teamPane) } catch { /* Storage can be unavailable. */ } }, [teamPane])
+  const [liveViewMode, setLiveViewMode] = useState<LiveViewMode>(readLiveViewMode)
+  const updateLiveViewMode = useCallback((mode: LiveViewMode) => {
+    setLiveViewMode(mode)
+    writeLiveViewMode(mode)
+  }, [])
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === LIVE_VIEW_MODE_STORAGE_KEY) {
+        setLiveViewMode(readLiveViewMode())
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [])
+  const [boardFocusRequest, setBoardFocusRequest] = useState<{ sessionId: string; agentId: string | null; tick: number } | null>(null)
+  const openInBoard = useCallback((sessionId: string, agentId: string | null) => {
+    bridge.selectSession(sessionId)
+    setBoardFocusRequest(prev => ({ sessionId, agentId, tick: (prev?.tick ?? 0) + 1 }))
+    setTeamPane('board')
+    setZoomToFitTrigger(value => value + 1)
+  }, [bridge])
   // The team Graph draws straight from the T3 snapshot. The force simulation, with its own frame loop, only
   // serves the native graph when no T3 team session or snapshot exists.
   const teamSnapshot = bridge.selectedSessionId ? bridge.teamSnapshots[bridge.selectedSessionId] : undefined
@@ -278,6 +300,9 @@ export function AgentVisualizer({ desktopWidget = false }: { desktopWidget?: boo
           onScope={scope => { setTeamScope(scope); setZoomToFitTrigger(value => value + 1) }}
           pane={teamPane}
           onPane={pane => { setTeamPane(pane); setZoomToFitTrigger(value => value + 1) }}
+          liveViewMode={liveViewMode}
+          onLiveViewModeChange={updateLiveViewMode}
+          focusRequest={boardFocusRequest}
           viewerControls={<FlowControls bridge={bridge} />}
           promptBar={promptReady && !desktopWidget ? (
             <PromptBar projects={t3Projects} threads={t3Sessions} models={promptModels}
@@ -296,6 +321,9 @@ export function AgentVisualizer({ desktopWidget = false }: { desktopWidget?: boo
               selectedAgentId={selectedId}
               onSelect={onSelect}
               fitTrigger={zoomToFitTrigger}
+              preferredLiveMode={liveViewMode}
+              onPreferredLiveModeChange={updateLiveViewMode}
+              onOpenInBoard={openInBoard}
             />
           ) : (
             <AgentCanvas

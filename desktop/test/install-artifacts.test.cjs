@@ -71,3 +71,16 @@ test('rejects linked candidate, canonical and rollback paths before touching ins
   if(!part.startsWith('canonical'))assert.equal(fs.readFileSync(f.canonical,'utf8'),'installed A')
  }
 })
+test('reports actionable Agent Flow.exe lock guidance on EPERM and supports stopRunning hook',async t=>{
+ const f=fixture(t),rename=fs.promises.rename.bind(fs.promises)
+ t.mock.method(fs.promises,'rename',async(source,destination,...rest)=>{
+  if(destination===f.rollback)throw Object.assign(new Error('EPERM: operation not permitted'),{code:'EPERM'})
+  return rename(source,destination,...rest)
+ })
+ await assert.rejects(installCandidateAsar({repoRoot:f.root}),/Agent Flow\.exe[\s\S]*--stop-running/i)
+ t.mock.restoreAll()
+ let stopped=false
+ const res=await installCandidateAsar({repoRoot:f.root,stopRunning:true,stopApp:async()=>{stopped=true}})
+ assert.equal(stopped,true)
+ assert.equal(res.installed,true)
+})

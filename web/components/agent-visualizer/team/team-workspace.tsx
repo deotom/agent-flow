@@ -6,7 +6,7 @@ import type { SourceHealth, TeamAgentRow, TeamSnapshot, TeamTaskRow, TransportSt
 import { LEGEND, STATUS_LABEL, ageLabel, buildTeamView, compareTeamTaskRecency, connectionView, deliverySteps, describeActivity, teamTitle, treeGuides, type AttentionItem, type TreeGuide, type ConnectionView, type TeamRow, type TeamScope, type TeamView } from '@/lib/team-model'
 import { buildGraphView, buildMissionView, type MissionNode, type MissionView } from '@/lib/mission-model'
 import { formatModelName } from '@/lib/utils'
-import type { AnimationMode } from '@/lib/viewer-preferences'
+import type { AnimationMode, LiveViewMode } from '@/lib/viewer-preferences'
 import { FlowIcon } from '../flow-icon'
 import { AgentLamp, ContextMeter, DeliveryTrack, TeamReactor } from './team-visuals'
 import { OfficeView } from '../office/office-view'
@@ -40,6 +40,9 @@ interface TeamWorkspaceProps {
   onScope: (scope: TeamScope) => void
   pane: TeamPane
   onPane: (pane: TeamPane) => void
+  liveViewMode?: LiveViewMode
+  onLiveViewModeChange?: (mode: LiveViewMode) => void
+  focusRequest?: { sessionId: string; agentId: string | null; tick: number } | null
   viewerControls?: ReactNode
   renderGraph: (selectedId: string | null, onSelect: (id: string | null) => void, hiddenIds: ReadonlySet<string>, mission: MissionView | undefined, live: boolean) => ReactNode
   /** Prompt bar shown under the board and the graph when the desktop app can send prompts. */
@@ -301,12 +304,16 @@ function TaskEvidence({ task }: { task: TeamTaskRow }) {
   )
 }
 
-function DetailPanel({ snapshot, agentId, live, now, portrait, onSelect, onClose }: { snapshot: TeamSnapshot; agentId: string; live: boolean; now: number; portrait?:AgentPortraitArt; onSelect: (id: string) => void; onClose: () => void }) {
+function DetailPanel({ snapshot, agentId, live, now, portrait, teamSnapshots, onSelect, onJumpRelay, onClose }: { snapshot: TeamSnapshot; agentId: string; live: boolean; now: number; portrait?:AgentPortraitArt; teamSnapshots?: Record<string, TeamSnapshot>; onSelect: (id: string) => void; onJumpRelay?: (sessionId: string, agentId: string) => void; onClose: () => void }) {
   const agent = snapshot.agents.find(row => row.id === agentId)
   if (!agent) return null
   const task = snapshot.tasks.filter(row => row.childId === agent.id).sort(compareTeamTaskRecency)[0]
   const parent = agent.parentId ? snapshot.agents.find(row => row.id === agent.parentId) : undefined
   const children = snapshot.agents.filter(row => row.parentId === agent.id)
+  const relays = (snapshot.crossLinks ?? []).filter(link =>
+    (link.fromSessionId === snapshot.sessionId && link.fromAgentId === agent.id)
+    || (link.toSessionId === snapshot.sessionId && link.toAgentId === agent.id),
+  )
   const prompt = task?.task ?? agent.task
   return (
     <aside className="jv-detail" aria-label={`Details for ${agent.name}`}>
@@ -346,6 +353,35 @@ function DetailPanel({ snapshot, agentId, live, now, portrait, onSelect, onClose
           {agent.requestKind && <p className="jv-caption jv-warn-text">Open request in T3: {agent.requestKind.replace(/[_-]+/g, ' ')}</p>}
         </section>
         {task && <TaskEvidence task={task} />}
+        {relays.length > 0 && (
+          <section className="jv-section" aria-label="Cross-session relays">
+            <h3 className="jv-eyebrow">Cross-session relays ({relays.length})</h3>
+            <ul className="jv-children">
+              {relays.map((relay, idx) => {
+                const outgoing = relay.fromSessionId === snapshot.sessionId && relay.fromAgentId === agent.id
+                const partnerSession = outgoing ? relay.toSessionId : relay.fromSessionId
+                const partnerAgentId = outgoing ? relay.toAgentId : relay.fromAgentId
+                const partnerSnap = teamSnapshots?.[partnerSession]
+                const partnerTeam = partnerSnap?.title || teamTitle(partnerSession)
+                const partnerAgent = partnerSnap?.agents.find(a => a.id === partnerAgentId)?.name
+                const label = outgoing
+                  ? `${relay.kind} → ${partnerAgent ? `${partnerAgent} (${partnerTeam})` : partnerTeam}`
+                  : `${relay.kind} ← ${partnerTeam}`
+                return (
+                  <li key={`${partnerSession}-${partnerAgentId}-${idx}`}>
+                    {onJumpRelay ? (
+                      <button className="jv-link-button" onClick={() => onJumpRelay(partnerSession, partnerAgentId)}>
+                        <span>⇄ {label}</span>
+                      </button>
+                    ) : (
+                      <span>⇄ {label}</span>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          </section>
+        )}
         {children.length > 0 && (
           <section className="jv-section" aria-label="Workers">
             <h3 className="jv-eyebrow">Delegated to ({children.length})</h3>
@@ -452,7 +488,15 @@ export function resolveBoardLiveSessions(
     return b.updatedAt - a.updatedAt
   })
 
-  const active = mapped.filter(entry => entry.isLive)
+  const directActive = mapped.filter(entry => entry.isLive)
+  const linkedPartners = new Set<string>()
+  for (const act of directActive) {
+    for (const link of act.snapshot.crossLinks ?? []) {
+      if (link.fromSessionId === act.session.id) linkedPartners.add(link.toSessionId)
+      if (link.toSessionId === act.session.id && link.kind !== 'read') linkedPartners.add(link.fromSessionId)
+    }
+  }
+  const active = mapped.filter(entry => entry.isLive || linkedPartners.has(entry.session.id))
   let ordered: BoardLiveEntry[]
   if (prevSlotOrder.length > 0 && active.length > 0) {
     const byId = new Map(active.map(entry => [entry.session.id, entry]))
@@ -506,17 +550,43 @@ export function resolveBoardLiveSessions(
     entries = [latestEntry]
   }
 
-  const totalWorkingAgents = active.reduce((sum, entry) => sum + entry.working + (entry.leadActive ? 1 : 0), 0)
-  const totalNeedsYou = active.reduce((sum, entry) => sum + entry.needsYou, 0)
+  const totalWorkingAgents = directActive.reduce((sum, entry) => sum + entry.working + (entry.leadActive ? 1 : 0), 0)
+  const totalNeedsYou = directActive.reduce((sum, entry) => sum + entry.needsYou, 0)
   return {
     entries,
     allSessions,
     slotOrder: isFallbackIdle ? [] : entries.map(entry => entry.session.id),
     isFallbackIdle,
-    liveCount: active.length,
+    liveCount: directActive.length,
     totalWorkingAgents,
     totalNeedsYou,
   }
+}
+
+function describeTeamRelay(snapshot: TeamSnapshot, teamSnapshots: Record<string, TeamSnapshot>): { label: string; title: string } | null {
+  const links = snapshot.crossLinks ?? []
+  if (!links.length) return null
+  const first = links[0]
+  const outgoing = first.fromSessionId === snapshot.sessionId
+  const partnerSessionId = outgoing ? first.toSessionId : first.fromSessionId
+  const partnerSnap = teamSnapshots[partnerSessionId]
+  const partnerTeam = partnerSnap?.title || teamTitle(partnerSessionId)
+  const rawAgentName = outgoing
+    ? partnerSnap?.agents.find(a => a.id === first.toAgentId)?.name
+    : snapshot.agents.find(a => a.id === first.toAgentId)?.name
+  const shortAgentName = rawAgentName ? rawAgentName.split(':')[0].trim().slice(0, 18) : ''
+  const label = links.length === 1
+    ? (shortAgentName ? `⇄ ${shortAgentName}` : '⇄ Relay')
+    : `⇄ ${links.length} relays`
+  const title = links.map(link => {
+    const out = link.fromSessionId === snapshot.sessionId
+    const otherSid = out ? link.toSessionId : link.fromSessionId
+    const otherSnap = teamSnapshots[otherSid]
+    const otherName = otherSnap?.title || teamTitle(otherSid)
+    const targetName = (out ? otherSnap : snapshot)?.agents.find(a => a.id === link.toAgentId)?.name ?? link.toAgentId
+    return out ? `${link.kind} → ${targetName} (${otherName})` : `${link.kind} ${targetName} ← ${otherName}`
+  }).join(' · ')
+  return { label: label || `⇄ ${partnerTeam}`, title }
 }
 
 interface LiveBoardTeamSectionProps {
@@ -526,11 +596,14 @@ interface LiveBoardTeamSectionProps {
   live: boolean
   motion: AnimationMode
   visible: boolean
+  collapsed: boolean
+  teamSnapshots: Record<string, TeamSnapshot>
   atlas: CanvasImageSource | null
   identitySlots: ReadonlyMap<string, number>
   DesktopGraph: typeof DesktopMissionTree | typeof DesktopMissionDag
   onSelectInSession: (sessionId: string, agentId: string | null) => void
   onFocusSession: (sessionId: string) => void
+  onToggleCollapse: (sessionId: string) => void
   showHeader: boolean
 }
 
@@ -541,11 +614,14 @@ const LiveBoardTeamSection = memo(function LiveBoardTeamSection({
   live,
   motion,
   visible,
+  collapsed,
+  teamSnapshots,
   atlas,
   identitySlots,
   DesktopGraph,
   onSelectInSession,
   onFocusSession,
+  onToggleCollapse,
   showHeader,
 }: LiveBoardTeamSectionProps) {
   const onSelect = useCallback(
@@ -566,37 +642,51 @@ const LiveBoardTeamSection = memo(function LiveBoardTeamSection({
   else if (activeAgents > 0) metaParts.push(`${activeAgents} active`)
   else metaParts.push(entry.totalWorkers > 0 ? `${entry.totalWorkers} settled` : 'idle')
   const tone = entry.needsYou > 0 ? 'waiting' : entry.isLive ? 'working' : 'idle'
+  const relay = describeTeamRelay(entry.snapshot, teamSnapshots)
 
   return (
-    <article className="af-board-live-team" data-flow-session={entry.session.id} data-live-team={entry.isLive || undefined}>
+    <article className="af-board-live-team" data-flow-session={entry.session.id} data-live-team={entry.isLive || undefined} data-collapsed={collapsed || undefined}>
       {showHeader && (
         <header className="af-board-team-head">
+          <button
+            type="button"
+            className="af-board-team-toggle"
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? `Expand ${entry.title}` : `Collapse ${entry.title}`}
+            title={collapsed ? `Expand ${entry.title}` : `Collapse ${entry.title}`}
+            onClick={() => onToggleCollapse(entry.session.id)}
+          >
+            {collapsed ? '▸' : '▾'}
+          </button>
           <span className="af-board-team-dot" data-tone={tone} aria-hidden="true" />
           {realProject && <span className="af-board-team-project">{realProject}</span>}
           <span className="af-board-team-title" title={entry.title}>{entry.title}</span>
+          {relay && <span className="af-board-relay-badge" title={relay.title}>{relay.label}</span>}
           <span className="af-board-team-meta">{metaParts.join(' · ')}</span>
           <button type="button" className="af-board-team-focus" onClick={() => onFocusSession(entry.session.id)} title={`Focus ${entry.title}`}>
             Focus
           </button>
         </header>
       )}
-      <DesktopGraph
-        embedded
-        hideAlert
-        mission={mission}
-        selected={selectedAgentId}
-        live={live}
-        motion={motion}
-        visible={visible}
-        atlas={atlas}
-        onSelect={onSelect}
-        appearanceFor={appearanceFor}
-      />
+      {!collapsed && (
+        <DesktopGraph
+          embedded
+          hideAlert
+          mission={mission}
+          selected={selectedAgentId}
+          live={live}
+          motion={motion}
+          visible={visible}
+          atlas={atlas}
+          onSelect={onSelect}
+          appearanceFor={appearanceFor}
+        />
+      )}
     </article>
   )
 })
 
-export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSession, teamSnapshots, health, transport, animationMode, visible = true, scope, onScope, pane, onPane, viewerControls, renderGraph, promptBar }: TeamWorkspaceProps) {
+export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSession, teamSnapshots, health, transport, animationMode, visible = true, scope, onScope, pane, onPane, liveViewMode, onLiveViewModeChange, focusRequest, viewerControls, renderGraph, promptBar }: TeamWorkspaceProps) {
   const now = useClock(workspaceClockIntervalMs(pane, visible))
   const snapshot = selectedSessionId ? teamSnapshots[selectedSessionId] ?? null : null
   const connection = connectionView(transport, health, now)
@@ -620,12 +710,26 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
   const workspaceOptions = useRef<HTMLDetailsElement>(null)
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
   const [officeSelection, setOfficeSelection] = useState<{ sessionId: string; agentId: string } | null>(null)
-  const [boardViewMode, setBoardViewMode] = useState<'live' | 'focus'>('live')
+  const [localBoardViewMode, setLocalBoardViewMode] = useState<LiveViewMode>('live')
+  const boardViewMode = liveViewMode ?? localBoardViewMode
+  const setBoardViewMode = useCallback((next: LiveViewMode) => {
+    setLocalBoardViewMode(next)
+    onLiveViewModeChange?.(next)
+  }, [onLiveViewModeChange])
   const [boardMenuOpen, setBoardMenuOpen] = useState(false)
   const [boardLiveSelection, setBoardLiveSelection] = useState<{ sessionId: string; agentId: string } | null>(null)
   const [liveExpanded, setLiveExpanded] = useState<Set<string>>(() => new Set())
+  const [collapsedLiveSessions, setCollapsedLiveSessions] = useState<Set<string>>(() => new Set())
   const boardSlotOrderRef = useRef<string[]>([])
   const liveBoardScrollRef = useRef<HTMLElement>(null)
+  const toggleLiveCollapsed = useCallback((sessionId: string) => {
+    setCollapsedLiveSessions(previous => {
+      const next = new Set(previous)
+      if (next.has(sessionId)) next.delete(sessionId)
+      else next.add(sessionId)
+      return next
+    })
+  }, [])
   const closeBoardMenu = useCallback(() => setBoardMenuOpen(false), [])
   const boardHudRef = useDismissOnOutside(boardMenuOpen, closeBoardMenu)
   const [focusRevealTick, setFocusRevealTick] = useState(0)
@@ -665,6 +769,23 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
   boardSlotOrderRef.current = boardLive.slotOrder
   const hasMultipleBoardSessions = boardLive.allSessions.length > 1
   const boardLiveActive = pane === 'board' && boardViewMode === 'live' && hasMultipleBoardSessions
+  useEffect(() => {
+    if (!focusRequest?.tick) return
+    selections.current.set(focusRequest.sessionId, focusRequest.agentId)
+    setSelectedAgentId(focusRequest.agentId)
+    setBoardLiveSelection(focusRequest.agentId ? { sessionId: focusRequest.sessionId, agentId: focusRequest.agentId } : null)
+    setCollapsedLiveSessions(previous => {
+      if (!previous.has(focusRequest.sessionId)) return previous
+      const next = new Set(previous)
+      next.delete(focusRequest.sessionId)
+      return next
+    })
+    const targetSnap = teamSnapshotsRef.current[focusRequest.sessionId]
+    const inLive = boardLive.entries.some(entry => entry.session.id === focusRequest.sessionId)
+    if (targetSnap && !isSnapshotLiveActive(targetSnap) && !inLive) setBoardViewMode('focus')
+    // React only when Graph -> Board jump trigger increments
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusRequest?.tick])
   const liveEntriesData = useMemo(() => {
     if (!boardLiveActive) return []
     return boardLive.entries.map(entry => {
@@ -761,14 +882,27 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
   }
   const jumpLiveAttention = (target: { sessionId: string; node: MissionNode }) => {
     selectInLiveSession(target.sessionId, target.node.id)
-    const container = liveBoardScrollRef.current
-    if (!container) return
-    const esc = (v: string) => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(v) : v.replace(/["\\]/g, '\\$&'))
-    const el = container.querySelector<HTMLElement>(
-      `[data-flow-session="${esc(target.sessionId)}"] [data-flow-node="${esc(target.node.id)}"]`,
-    )
-    el?.scrollIntoView({ behavior: prefersSmoothScroll(animationMode) ? 'smooth' : 'auto', block: 'center', inline: 'center' })
-    el?.focus({ preventScroll: true })
+    setCollapsedLiveSessions(previous => {
+      if (!previous.has(target.sessionId)) return previous
+      const next = new Set(previous)
+      next.delete(target.sessionId)
+      return next
+    })
+    const scrollTarget = () => {
+      const container = liveBoardScrollRef.current
+      if (!container) return
+      const esc = (v: string) => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(v) : v.replace(/["\\]/g, '\\$&'))
+      const el = container.querySelector<HTMLElement>(
+        `[data-flow-session="${esc(target.sessionId)}"] [data-flow-node="${esc(target.node.id)}"]`,
+      )
+      el?.scrollIntoView({ behavior: prefersSmoothScroll(animationMode) ? 'smooth' : 'auto', block: 'center', inline: 'center' })
+      el?.focus({ preventScroll: true })
+    }
+    if (collapsedLiveSessions.has(target.sessionId) && typeof requestAnimationFrame !== 'undefined') {
+      requestAnimationFrame(() => requestAnimationFrame(scrollTarget))
+    } else {
+      scrollTarget()
+    }
   }
   // Stable callbacks keep the memoized desktop graph from re-rendering on every clock tick.
   const selectRef = useRef(select)
@@ -1075,11 +1209,14 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
                       live={live}
                       motion={animationMode}
                       visible={visible}
+                      collapsed={collapsedLiveSessions.has(entry.session.id)}
+                      teamSnapshots={teamSnapshots}
                       atlas={avatarArt}
                       identitySlots={identitySlots}
                       DesktopGraph={DesktopGraph}
                       onSelectInSession={selectInLiveSession}
                       onFocusSession={focusBoardSession}
+                      onToggleCollapse={toggleLiveCollapsed}
                       showHeader={hasMultipleBoardSessions}
                     />
                   ))}
@@ -1096,30 +1233,44 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
               {boardLiveActive ? (
                 liveEntriesData.map(({ entry, teamView }) => {
                   const teamGuides = treeGuides(teamView.rows.map(row => rowDepth(row, widget)))
+                  const collapsed = collapsedLiveSessions.has(entry.session.id)
+                  const relay = describeTeamRelay(entry.snapshot, teamSnapshots)
                   return (
                     <section key={entry.session.id} className="jv-live-team" data-flow-session={entry.session.id}>
                       <header className="jv-live-team-head">
+                        <button
+                          type="button"
+                          className="af-board-team-toggle"
+                          aria-expanded={!collapsed}
+                          aria-label={collapsed ? `Expand ${entry.title}` : `Collapse ${entry.title}`}
+                          onClick={() => toggleLiveCollapsed(entry.session.id)}
+                        >
+                          {collapsed ? '▸' : '▾'}
+                        </button>
                         <span className="jv-dot" data-active={entry.isLive} aria-hidden="true" />
                         <strong>{entry.title}</strong>
                         {entry.project && entry.project.toLowerCase() !== 'no project' && <span className="jv-muted">{entry.project}</span>}
+                        {relay && <span className="af-board-relay-badge" title={relay.title}>{relay.label}</span>}
                         <button type="button" className="af-board-team-focus" onClick={() => focusBoardSession(entry.session.id)}>Focus</button>
                       </header>
-                      <ol className="jv-tree" aria-label={`Team members: ${entry.title}`}>
-                        {teamView.rows.map((row, index) => (
-                          <AgentRowCard
-                            key={row.agent.id}
-                            row={row}
-                            guides={teamGuides[index]}
-                            selected={boardLiveSelection?.sessionId === entry.session.id && row.agent.id === boardLiveSelection.agentId}
-                            live={live}
-                            now={now}
-                            compact={widget}
-                            desktop={desktopPortraits}
-                            portrait={portraitFor(entry.snapshot.sessionId, row.agent.id)}
-                            onSelect={id => selectInLiveSession(entry.session.id, boardLiveSelection?.sessionId === entry.session.id && id === boardLiveSelection.agentId ? null : id)}
-                          />
-                        ))}
-                      </ol>
+                      {!collapsed && (
+                        <ol className="jv-tree" aria-label={`Team members: ${entry.title}`}>
+                          {teamView.rows.map((row, index) => (
+                            <AgentRowCard
+                              key={row.agent.id}
+                              row={row}
+                              guides={teamGuides[index]}
+                              selected={boardLiveSelection?.sessionId === entry.session.id && row.agent.id === boardLiveSelection.agentId}
+                              live={live}
+                              now={now}
+                              compact={widget}
+                              desktop={desktopPortraits}
+                              portrait={portraitFor(entry.snapshot.sessionId, row.agent.id)}
+                              onSelect={id => selectInLiveSession(entry.session.id, boardLiveSelection?.sessionId === entry.session.id && id === boardLiveSelection.agentId ? null : id)}
+                            />
+                          ))}
+                        </ol>
+                      )}
                     </section>
                   )
                 })
@@ -1138,7 +1289,24 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
           </div>
         )}
         {!office && selectedExists && detailSnapshot && <DetailPanel snapshot={detailSnapshot} agentId={detailAgentId!} live={live} now={now} portrait={portraitFor(detailSnapshot.sessionId,detailAgentId!)}
+          teamSnapshots={teamSnapshots}
           onSelect={id => boardLiveActive ? selectInLiveSession(detailSnapshot.sessionId, id) : select(id)}
+          onJumpRelay={(sid, aid) => {
+            if (boardLiveActive && boardLive.entries.some(e => e.session.id === sid)) {
+              selectInLiveSession(sid, aid)
+              setCollapsedLiveSessions(previous => {
+                if (!previous.has(sid)) return previous
+                const next = new Set(previous)
+                next.delete(sid)
+                return next
+              })
+            } else {
+              selections.current.set(sid, aid)
+              setSelectedAgentId(aid)
+              setBoardViewMode('focus')
+              onSelectSession(sid)
+            }
+          }}
           onClose={() => boardLiveActive ? setBoardLiveSelection(null) : select(null)} />}
       </main>
 

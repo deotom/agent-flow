@@ -1,7 +1,7 @@
 import * as path from 'node:path'
 import type { AgentEvent, SessionInfo } from './protocol'
 // @ts-ignore -- shared web contract intentionally lives outside extension/rootDir.
-import type { AgentRuntime, TeamActivity, TeamAgentRow, TeamDelivery, TeamSnapshot, TeamTaskRow } from '../../web/lib/team-types'
+import type { AgentRuntime, TeamActivity, TeamAgentRow, TeamCrossLink, TeamDelivery, TeamSnapshot, TeamTaskRow } from '../../web/lib/team-types'
 
 export type T3Row = Record<string, unknown>
 export interface T3Projection {
@@ -13,6 +13,7 @@ export interface T3Projection {
   providerThreads: T3Row[]
   requests: T3Row[]
   nodes?: T3Row[]
+  crossCalls?: T3Row[]
 }
 export interface T3Team { session: SessionInfo; event: AgentEvent }
 const text = (value: unknown): string => typeof value === 'string' ? value : ''
@@ -124,7 +125,7 @@ function selectT3Topology(data: T3Projection, workspaces: string[] | null, paylo
     const root = rootOf(member[0])
     if (root !== undefined) membersByRoot.get(root)?.push(member)
   }
-  return { liveProjects, projectNames, threads, parents, roots, membersByRoot }
+  return { liveProjects, projectNames, threads, parents, roots, membersByRoot, rootOf }
 }
 export function selectT3ThreadIds(data: T3Projection, workspaces: string[] | null): string[] {
   const { roots, membersByRoot } = selectT3Topology(data, workspaces)
@@ -191,7 +192,81 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
       else index.set(id, [item])
     }
   }
-  const { projectNames, threads, parents, roots, membersByRoot } = selectT3Topology(data, workspaces, payloadFor)
+  const { projectNames, threads, parents, roots, membersByRoot, rootOf } = selectT3Topology(data, workspaces, payloadFor)
+  const rootSet = new Set(roots.map(([id]) => id))
+  const activeRunStatuses = new Set(['running', 'starting', 'queued', 'pending', 'in_progress'])
+  const doneRunStatuses = new Set(['completed', 'failed', 'cancelled', 'interrupted'])
+  const activeThreads = new Set<string>()
+  const latestCompletedAtByThread = new Map<string, number>()
+  for (const run of data.runs) {
+    const tid = text(run.thread_id)
+    if (!tid) continue
+    const st = text(run.status)
+    if (activeRunStatuses.has(st)) activeThreads.add(tid)
+    if (doneRunStatuses.has(st)) {
+      const doneAt = optionalTimestamp(run.completed_at)
+      if (doneAt !== null && doneAt > 0 && doneAt > (latestCompletedAtByThread.get(tid) ?? -Infinity)) {
+        latestCompletedAtByThread.set(tid, doneAt)
+      }
+    }
+  }
+  const kindRank: Record<TeamCrossLink['kind'], number> = { send: 3, wait: 2, read: 1 }
+  const crossDedup = new Map<string, { link: TeamCrossLink; srcThread: string; dstThread: string }>()
+  for (const call of data.crossCalls ?? []) {
+    const srcThread = text(call.thread_id), dstThread = text(call.target_thread_id)
+    if (!srcThread || !dstThread || srcThread === dstThread) continue
+    const srcRoot = rootOf(srcThread), dstRoot = rootOf(dstThread)
+    if (!srcRoot || !dstRoot || srcRoot === dstRoot || !rootSet.has(srcRoot) || !rootSet.has(dstRoot)) continue
+    const tool = text(call.tool_name).toLowerCase()
+    const kind: TeamCrossLink['kind'] | null = tool.includes('t3_thread_send') ? 'send'
+      : tool.includes('t3_thread_wait') ? 'wait'
+      : tool.includes('t3_thread_read') ? 'read' : null
+    if (!kind) continue
+    const fromSessionId = `t3:${srcRoot}`, toSessionId = `t3:${dstRoot}`
+    const fromAgentId = `t3-agent:${srcThread}`, toAgentId = `t3-agent:${dstThread}`
+    const updatedAt = timestamp(call.updated_at)
+    const key = `${fromSessionId}|${fromAgentId}|${toSessionId}|${toAgentId}`
+    const prev = crossDedup.get(key)
+    if (!prev || kindRank[kind] > kindRank[prev.link.kind] || (kind === prev.link.kind && updatedAt > prev.link.updatedAt)) {
+      crossDedup.set(key, {
+        link: {
+          fromSessionId, fromAgentId, toSessionId, toAgentId,
+          kind: prev && kindRank[prev.link.kind] > kindRank[kind] ? prev.link.kind : kind,
+          updatedAt: prev ? Math.max(prev.link.updatedAt, updatedAt) : updatedAt,
+        },
+        srcThread,
+        dstThread,
+      })
+    }
+  }
+  const survivingCross: Array<{ link: TeamCrossLink; srcThread: string; dstThread: string }> = []
+  for (const entry of crossDedup.values()) {
+    const dstDoneAt = latestCompletedAtByThread.get(entry.dstThread) ?? 0
+    if (!activeThreads.has(entry.srcThread) && dstDoneAt > entry.link.updatedAt) continue
+    survivingCross.push(entry)
+  }
+  const byTarget = new Map<string, Array<{ link: TeamCrossLink; srcThread: string; dstThread: string }>>()
+  for (const entry of survivingCross) {
+    const tKey = `${entry.link.toSessionId}|${entry.link.toAgentId}`
+    const list = byTarget.get(tKey)
+    if (list) list.push(entry); else byTarget.set(tKey, [entry])
+  }
+  const crossLinksByRoot = new Map<string, TeamCrossLink[]>()
+  for (const entries of byTarget.values()) {
+    const callers = new Set(entries.map(e => e.link.fromSessionId))
+    let newestPriorityAt = -Infinity
+    if (callers.size > 1) {
+      const actionEntries = entries.some(e => e.link.kind !== 'read') ? entries.filter(e => e.link.kind !== 'read') : entries
+      for (const e of actionEntries) if (e.link.updatedAt > newestPriorityAt) newestPriorityAt = e.link.updatedAt
+    }
+    for (const entry of entries) {
+      if (callers.size > 1 && !activeThreads.has(entry.srcThread) && entry.link.updatedAt < newestPriorityAt) continue
+      for (const owner of [entry.link.fromSessionId, entry.link.toSessionId]) {
+        const list = crossLinksByRoot.get(owner)
+        if (list) list.push(entry.link); else crossLinksByRoot.set(owner, [entry.link])
+      }
+    }
+  }
   const result: T3Team[] = []
   for (const [rootId, root] of roots) {
     const members = membersByRoot.get(rootId)!
@@ -361,8 +436,10 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
     const updatedCandidates = [root, ...members.map(([, row]) => row), ...taskRows,
       ...data.providerThreads.filter(row => memberIds.has(text(row.thread_id))), ...data.items.filter(row => memberIds.has(text(row.thread_id)))]
       .map(row => itemUpdatedAt(row)).filter((value): value is number => value !== null)
+    const teamCrossLinks = crossLinksByRoot.get(session.id)
     const team: TeamSnapshot = { sessionId: session.id, title: text(root.title) || 'Untitled team', project: projectNames.get(text(root.project_id)) || null, active,
-      updatedAt: updatedCandidates.length ? Math.max(...updatedCandidates) : null, agents: teamAgents, tasks: teamTasks }
+      updatedAt: updatedCandidates.length ? Math.max(...updatedCandidates) : null, agents: teamAgents, tasks: teamTasks,
+      ...(teamCrossLinks?.length ? { crossLinks: [...teamCrossLinks].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 20) } : {}) }
     result.push({ session, event: { sessionId: session.id, time: relative(new Date(now).toISOString()), type: 'session_snapshot',
       payload: { agents, delegations, team, round: 0, source: 't3', preserveLayout: true, preserveHistory: true } } })
   }

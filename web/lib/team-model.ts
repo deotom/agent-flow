@@ -135,7 +135,9 @@ function latestTaskByChild(tasks: TeamTaskRow[]): Map<string, TeamTaskRow> {
 
 /** Open work: finished rows drop out so old work cannot bury current work. */
 function isOpen(agent: TeamAgentRow, task: TeamTaskRow | undefined): boolean {
-  if (agent.role === 'lead' || !isTerminal(agent.status)) return true
+  if (agent.role === 'lead') return true
+  if (agent.status === 'idle') return false
+  if (!isTerminal(agent.status)) return true
   // A cancelled worker was stopped on purpose; it is history, not open work.
   if (agent.status === 'cancelled') return false
   // A finished result T3 discarded is history; the discarded alert still reports it.

@@ -1,0 +1,1489 @@
+import { isWorking } from '@/lib/team-model'
+import type { OrbGraphAgent, OrbGraphCrossLink } from '@/lib/orb-model'
+import type { TeamAgentStatus } from '@/lib/team-types'
+import {
+  BRAND_META,
+  MONO,
+  NEURAL_PALETTE,
+  SANS,
+  STILL_T,
+  TAU,
+  clamp,
+  hash01,
+  isAskStatus,
+  mixHex,
+  neuralStatusText,
+  orbitPoint3D,
+  prng,
+  resolveBrand,
+  rgba,
+  statusColor,
+  type LeadTransition,
+  type NeuralBrand,
+  type NeuralNode,
+  type NeuralStatus,
+} from '../agent-visualizer/canvas/neural-shell/types'
+import { blit, darkNebulaS, fitText, glowS, measure, pinS, rayS, roundRectPath } from '../agent-visualizer/canvas/neural-shell/sprites'
+import { drawBrandLeadMark, drawBrandNodeGlyph, drawLeadBurst, drawPinLockReticle } from '../agent-visualizer/canvas/neural-shell/renderer'
+
+export interface OrbLeadBurst {
+  leadId: string
+  effect: LeadTransition
+}
+
+const TEAM_COLORS = ['#79bbff', '#ffc477', '#73e7ca', '#c8adff', '#f6a3bd', '#d4e991']
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
+export const ORB_RADIUS = 110
+const SHELL_R = 68
+const ORBIT_RX = 95
+const ORBIT_RY = 88
+
+function mapOrbStatus(status: TeamAgentStatus, isLead: boolean): NeuralStatus {
+  if (status === 'waiting_approval' || status === 'waiting_input') return status
+  if (status === 'running' || status === 'thinking' || status === 'background') return status
+  if (status === 'failed') return 'failed'
+  if (status === 'cancelled') return 'cancelled'
+  if (isLead) return status === 'idle' || status === 'done' ? 'idle' : 'running'
+  if (status === 'done') return 'received'
+  return 'idle'
+}
+
+export interface OrbPoint {
+  agent: OrbGraphAgent
+  kind: 'core' | 'orbit' | 'shell'
+  decorative?: boolean
+  order: number
+  brand: NeuralBrand
+  neuralStatus: NeuralStatus
+  working: boolean
+  urgent: boolean
+  orbitLive: boolean
+  teamColor: string
+  statusColor: string
+  brandColor: string
+  radius: number
+  phase: number
+  // 3D base coordinates for core Leads & geodesic shell vertices
+  ux: number
+  uy: number
+  uz: number
+  driftSpd: number
+  driftAmp: number
+  // 3D multi-axis orbital parameters for outer swarm
+  baseAng: number
+  curAng: number
+  orbitF: number
+  orbitIncX: number
+  orbitIncY: number
+  orbitDir: -1 | 1
+  orbitVel: number
+  wobblePh: number
+  // Rest coordinates & projected live coordinates
+  homeX: number
+  homeY: number
+  homeZ: number
+  homeScale: number
+  x: number
+  y: number
+  z: number
+  orbitScale: number
+  // Pinned pulled-out sub-agent state
+  pinnedBy?: OrbPoint | null
+  pinnedFromOriginX?: number
+  pinnedFromOriginY?: number
+  tw: number
+  neuralNode: NeuralNode
+}
+
+export interface OrbLink {
+  point: OrbPoint
+  parent: OrbPoint
+  side: -1 | 1
+  bend: number
+  period: number
+  seed: number
+}
+
+export interface OrbShellEdge {
+  a: OrbPoint
+  b: OrbPoint
+}
+
+export interface OrbShellChord {
+  a: OrbPoint
+  b: OrbPoint
+  spd: number
+  ph: number
+  col: string
+}
+
+export interface OrbMote {
+  tiltX: number
+  tiltY: number
+  tiltZ: number
+  spd: number
+  ph: number
+  rF: number
+  col: string
+}
+
+export interface OrbCrossEdge {
+  from: OrbPoint
+  to: OrbPoint
+  kind: OrbGraphCrossLink['kind']
+}
+
+export interface OrbConstellationScene {
+  points: OrbPoint[]
+  links: OrbLink[]
+  byId: Map<string, OrbPoint>
+  core: OrbPoint[]
+  movingWorkers: OrbPoint[]
+  orbitWorkers: OrbPoint[]
+  shellWorkers: OrbPoint[]
+  decorVerts: OrbPoint[]
+  shellEdges: OrbShellEdge[]
+  shellSpokes: OrbPoint[]
+  shellChords: OrbShellChord[]
+  motes: OrbMote[]
+  crossEdges: OrbCrossEdge[]
+  hasWorking: boolean
+}
+
+function makeNeuralAdapter(
+  agent: OrbGraphAgent,
+  brand: NeuralBrand,
+  neuralStatus: NeuralStatus,
+  radius: number,
+  phase: number,
+  color: string,
+  order: number,
+): NeuralNode {
+  return {
+    id: agent.id,
+    parentId: agent.parentId,
+    role: agent.role,
+    kind: agent.role === 'lead' ? 'lead' : 'worker',
+    name: agent.name,
+    runtime: agent.runtime,
+    brand,
+    model: agent.model,
+    status: neuralStatus,
+    act: null,
+    actLabel: null,
+    requestKind: agent.requestKind,
+    tools: agent.toolCallCount,
+    task: agent.task,
+    delivery: null,
+    order,
+    kids: [],
+    baseAng: phase,
+    orbitF: 1,
+    orbitIncX: 1,
+    orbitIncY: 0,
+    orbitDir: 1,
+    orbitSpd: 1,
+    orbitZ: 0,
+    orbitScale: 1,
+    wobbleAmp: 0,
+    wobbleSpd: 0.5,
+    wobblePh: phase,
+    curAng: phase,
+    x: 0,
+    y: 0,
+    r: radius,
+    ux: 0,
+    uy: 0,
+    uz: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    z: 0,
+    color,
+    tw: 0,
+    ph: phase,
+  }
+}
+
+export function layoutOrbConstellation(
+  agents: readonly OrbGraphAgent[],
+  crossLinks: readonly OrbGraphCrossLink[] = [],
+): OrbConstellationScene {
+  const leads = agents.filter(agent => agent.role === 'lead')
+  const byId = new Map<string, OrbPoint>()
+  const teams = new Map<string, { lead: OrbGraphAgent; workers: OrbGraphAgent[]; color: string }>()
+
+  for (const lead of leads) {
+    if (!teams.has(lead.sessionId)) {
+      teams.set(lead.sessionId, { lead, workers: [], color: TEAM_COLORS[teams.size % TEAM_COLORS.length] })
+    }
+  }
+
+  const allWorkers: OrbGraphAgent[] = []
+  for (const agent of agents) {
+    if (agent.role === 'worker') {
+      allWorkers.push(agent)
+      teams.get(agent.sessionId)?.workers.push(agent)
+    }
+  }
+
+  const coreCount = leads.length
+  const coreRadius = coreCount <= 1 ? 0 : clamp(8 + Math.sqrt(coreCount) * 3.4, 11, 22)
+  const leadScaleFactor = coreCount <= 1 ? 1 : clamp(0.88 / Math.pow(coreCount, 0.23), 0.42, 0.74)
+
+  const core: OrbPoint[] = leads.map((lead, index) => {
+    const isUrgent = lead.status === 'failed' || lead.status === 'waiting_approval' || lead.status === 'waiting_input'
+    const working = isWorking(lead.status)
+    const brand = resolveBrand(lead.runtime, lead.model)
+    const nStatus = mapOrbStatus(lead.status, true)
+    const teamColor = teams.get(lead.sessionId)?.color ?? TEAM_COLORS[index % TEAM_COLORS.length]
+    const sColor = statusColor(nStatus)
+    const bColor = BRAND_META[brand].primary
+    const ph = index * GOLDEN_ANGLE + hash01(`${lead.id}cp`) * 0.4
+    const ySphere = coreCount <= 1 ? 0 : (1 - (index / Math.max(1, coreCount - 1)) * 2) * 0.65
+    const rSphere = coreCount <= 1 ? 0 : Math.sqrt(Math.max(0, 1 - ySphere * ySphere))
+    const ux = rSphere * Math.cos(ph)
+    const uy = coreCount <= 1 ? 0 : Math.sin(ph) * rSphere * 0.85
+    const uz = ySphere
+    const radius = (coreCount <= 1 ? 12 : clamp(18 / Math.sqrt(coreCount), 5.6, 9.2)) * (working || isUrgent ? 1.08 : 0.96)
+    const node = makeNeuralAdapter(lead, brand, nStatus, radius, ph, bColor, index)
+    const point: OrbPoint = {
+      agent: lead,
+      kind: 'core',
+      order: index,
+      brand,
+      neuralStatus: nStatus,
+      working,
+      urgent: isUrgent,
+      orbitLive: working,
+      teamColor,
+      statusColor: sColor,
+      brandColor: bColor,
+      radius,
+      phase: ph,
+      ux,
+      uy,
+      uz,
+      driftSpd: 0.72 + (index % 5) * 0.14 + hash01(`${lead.id}ds`) * 0.25,
+      driftAmp: coreCount <= 1 ? 2.2 : 2.6 + (index % 3) * 0.65,
+      baseAng: ph,
+      curAng: ph,
+      orbitF: coreCount <= 1 ? 0 : coreRadius,
+      orbitIncX: 0,
+      orbitIncY: 0,
+      orbitDir: index % 2 === 0 ? 1 : -1,
+      orbitVel: 0,
+      wobblePh: ph,
+      homeX: 0,
+      homeY: 0,
+      homeZ: 0,
+      homeScale: leadScaleFactor,
+      x: 0,
+      y: 0,
+      z: 0,
+      orbitScale: leadScaleFactor,
+      tw: 0,
+      neuralNode: node,
+    }
+    byId.set(lead.id, point)
+    return point
+  })
+
+  // Partition sub-agents cleanly: busy workers & up to 10 scouts fly 3D tilted orbits; rest form the 3D Fibonacci Neural Shell
+  const parentCounts = new Map<string, number>()
+  for (const w of allWorkers) {
+    if (w.parentId) parentCounts.set(w.parentId, (parentCounts.get(w.parentId) ?? 0) + 1)
+  }
+
+  const workerRank = (w: OrbGraphAgent) => {
+    if (w.status === 'waiting_approval' || w.status === 'waiting_input') return 5
+    if (w.status === 'running' || w.status === 'thinking' || w.status === 'background') return 4
+    if ((parentCounts.get(w.id) ?? 0) > 0) return 3
+    if (w.status === 'failed') return 2
+    return 1
+  }
+
+  const rankedWorkers = [...allWorkers].sort((a, b) =>
+    workerRank(b) - workerRank(a)
+    || (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+    || a.id.localeCompare(b.id),
+  )
+
+  const orbitSet = new Set<string>()
+  const activeWorkers = rankedWorkers.filter(w => isWorking(w.status) || (parentCounts.get(w.id) ?? 0) > 0)
+  for (const w of activeWorkers.slice(0, 22)) orbitSet.add(w.id)
+  if (orbitSet.size < 10) {
+    for (const w of rankedWorkers) {
+      if (orbitSet.size >= 10) break
+      if (!orbitSet.has(w.id)) orbitSet.add(w.id)
+    }
+  }
+
+  const orbitWorkers: OrbPoint[] = []
+  const shellWorkers: OrbPoint[] = []
+  const orbitInput = allWorkers.filter(w => orbitSet.has(w.id))
+  const shellInput = allWorkers.filter(w => !orbitSet.has(w.id))
+
+  const wrapHalfPi = (a: number) => ((((a + Math.PI * 0.5) % Math.PI) + Math.PI) % Math.PI) - Math.PI * 0.5
+  const orbYaw = hash01(`${core[0]?.agent.id ?? 'orb'}:orbYaw`) * Math.PI
+  const nOrb = orbitInput.length
+  const orbitScaleBoost = clamp(1.15 - orbitInput.length * 0.015, 0.72, 1.05)
+  orbitInput.forEach((worker, idx) => {
+    const isUrgent = worker.status === 'failed' || worker.status === 'waiting_approval' || worker.status === 'waiting_input'
+    const working = isWorking(worker.status)
+    const brand = resolveBrand(worker.runtime, worker.model)
+    const nStatus = mapOrbStatus(worker.status, false)
+    const teamColor = teams.get(worker.sessionId)?.color ?? TEAM_COLORS[idx % TEAM_COLORS.length]
+    const sColor = statusColor(nStatus)
+    const bColor = BRAND_META[brand].primary
+    let orbitIncX: number
+    let orbitIncY: number
+    let orbitF: number
+    let orbitDir: -1 | 1
+    if (nOrb <= 1) {
+      const sgn = hash01(`${worker.id}os`) >= 0.5 ? 1 : -1
+      orbitIncX = sgn * (0.94 + hash01(`${worker.id}ox`) * 0.42)
+      orbitIncY = wrapHalfPi(orbYaw + (hash01(`${worker.id}oy`) - 0.5) * Math.PI)
+      orbitF = 0.9 + hash01(`${worker.id}of`) * 0.1
+      orbitDir = (hash01(`${worker.id}od`) >= 0.5 ? 1 : -1) as -1 | 1
+    } else if (nOrb === 2) {
+      orbitIncX = idx === 0 ? 0.92 + hash01(`${worker.id}ox`) * 0.12 : -(1.22 + hash01(`${worker.id}ox`) * 0.14)
+      orbitIncY = wrapHalfPi(orbYaw + idx * (Math.PI * 0.5) + (hash01(`${worker.id}oy`) - 0.5) * 0.24)
+      orbitF = (idx === 0 ? 0.82 : 1.02) + (hash01(`${worker.id}of`) - 0.5) * 0.03
+      orbitDir = (idx === 0 ? 1 : -1) as -1 | 1
+    } else {
+      const sgn = idx % 2 === 0 ? 1 : -1
+      const jitterSpan = Math.min(0.22, (Math.PI / nOrb) * 0.35)
+      const band = ((idx * 2) % nOrb) / Math.max(1, nOrb - 1)
+      orbitIncX = sgn * (0.92 + (idx % 3) * 0.16 + hash01(`${worker.id}ox`) * 0.1)
+      orbitIncY = wrapHalfPi(orbYaw + (idx / nOrb) * Math.PI + (hash01(`${worker.id}oy`) - 0.5) * jitterSpan)
+      orbitF = 0.8 + band * 0.26 + (hash01(`${worker.id}of`) - 0.5) * 0.03
+      orbitDir = sgn as -1 | 1
+    }
+
+    // Pick rest angle cleanly outside the center core aperture so sub-agents never obscure Leads at rest
+    let baseAng = (idx * GOLDEN_ANGLE) % TAU
+    let bestAng = baseAng
+    let bestDist = -1
+    for (let step = 0; step < 16; step++) {
+      const candAng = baseAng + (step * TAU) / 16
+      const [rx0, ry0] = orbitPoint3D(0, 0, ORBIT_RX, ORBIT_RY, false, orbitF, orbitIncX, orbitIncY, candAng)
+      const radial = Math.hypot(rx0, ry0)
+      if (radial > bestDist) {
+        bestDist = radial
+        bestAng = candAng
+      }
+      if (radial >= coreRadius + 32) {
+        bestAng = candAng
+        break
+      }
+    }
+    baseAng = bestAng
+
+    const radius = (isUrgent ? 6.4 : working ? 5.6 : 4.8) * orbitScaleBoost
+    const node = makeNeuralAdapter(worker, brand, nStatus, radius, baseAng, sColor, idx)
+    const point: OrbPoint = {
+      agent: worker,
+      kind: 'orbit',
+      order: idx,
+      brand,
+      neuralStatus: nStatus,
+      working,
+      urgent: isUrgent,
+      orbitLive: working,
+      teamColor,
+      statusColor: sColor,
+      brandColor: bColor,
+      radius,
+      phase: baseAng,
+      ux: 0,
+      uy: 0,
+      uz: 0,
+      driftSpd: 0,
+      driftAmp: 0,
+      baseAng,
+      curAng: baseAng,
+      orbitF,
+      orbitIncX,
+      orbitIncY,
+      orbitDir,
+      orbitVel: working ? 0.52 + hash01(`${worker.id}ov`) * 0.34 : 0.24 + hash01(`${worker.id}ov`) * 0.14,
+      wobblePh: hash01(`${worker.id}wp`) * TAU,
+      homeX: 0,
+      homeY: 0,
+      homeZ: 0,
+      homeScale: 1,
+      x: 0,
+      y: 0,
+      z: 0,
+      orbitScale: 1,
+      tw: 0,
+      neuralNode: node,
+    }
+    byId.set(worker.id, point)
+    orbitWorkers.push(point)
+  })
+
+  // Sort shell workers by session & order so each team's shell nodes naturally weave into a unified multi-brand 3D web
+  const shellTotal = shellInput.length
+  const workerSizeScale = clamp(Math.sqrt(90 / Math.max(1, shellTotal)), 0.72, 1.05)
+  shellInput.forEach((worker, idx) => {
+    const isUrgent = worker.status === 'failed' || worker.status === 'waiting_approval' || worker.status === 'waiting_input'
+    const working = isWorking(worker.status)
+    const brand = resolveBrand(worker.runtime, worker.model)
+    const nStatus = mapOrbStatus(worker.status, false)
+    const teamColor = teams.get(worker.sessionId)?.color ?? TEAM_COLORS[idx % TEAM_COLORS.length]
+    const sColor = statusColor(nStatus)
+    const bColor = BRAND_META[brand].primary
+    const ph = idx * GOLDEN_ANGLE
+    // Full-volume 3D Fibonacci sphere (skipping only a narrow 20-deg polar keyhole so inner Leads remain clear & clickable)
+    const rawZ = shellTotal <= 1 ? 0.34 : 1 - (idx / (shellTotal - 1)) * 2
+    const zUnit = clamp(rawZ, -0.88, 0.88)
+    const rRing = Math.sqrt(Math.max(0, 1 - zUnit * zUnit))
+    const amp = 0.78 + hash01(`${worker.id}sa`) * 0.26
+    const ux = Math.cos(ph) * rRing * amp
+    const uy = Math.sin(ph) * rRing * amp
+    const uz = zUnit * amp
+    const radius = (isUrgent ? 3.8 : 2.8) * workerSizeScale
+    const node = makeNeuralAdapter(worker, brand, nStatus, radius, ph, bColor, idx)
+    const point: OrbPoint = {
+      agent: worker,
+      kind: 'shell',
+      order: idx,
+      brand,
+      neuralStatus: nStatus,
+      working,
+      urgent: isUrgent,
+      orbitLive: false,
+      teamColor,
+      statusColor: sColor,
+      brandColor: bColor,
+      radius,
+      phase: ph,
+      ux,
+      uy,
+      uz,
+      driftSpd: 0,
+      driftAmp: 0,
+      baseAng: ph,
+      curAng: ph,
+      orbitF: 1,
+      orbitIncX: 0,
+      orbitIncY: 0,
+      orbitDir: 1,
+      orbitVel: 0,
+      wobblePh: ph,
+      homeX: 0,
+      homeY: 0,
+      homeZ: 0,
+      homeScale: 1,
+      x: 0,
+      y: 0,
+      z: 0,
+      orbitScale: 1,
+      tw: isUrgent ? 1.8 : hash01(`${worker.id}tw`) < 0.38 ? 1.1 + hash01(`${worker.id}tv`) * 1.3 : 0,
+      neuralNode: node,
+    }
+    byId.set(worker.id, point)
+    shellWorkers.push(point)
+  })
+
+  // Decorative geodesic shell when only Lead(s) exist (matches Graph's solo decorative geodesic dome)
+  const decorVerts: OrbPoint[] = []
+  if (allWorkers.length === 0) {
+    const primaryBrand = core[0]?.brand ?? 'generic'
+    const decorCount = 22
+    for (let i = 0; i < decorCount; i++) {
+    const ph = i * GOLDEN_ANGLE
+    const zUnit = (1 - (i / (decorCount - 1)) * 2) * 0.60
+    const rRing = Math.sqrt(Math.max(0, 1 - zUnit * zUnit))
+      const fakeAgent: OrbGraphAgent = {
+        id: `_orb_decor_${i}`,
+        parentId: null,
+        role: 'worker',
+        name: '',
+        runtime: null,
+        model: null,
+        status: 'done',
+        task: null,
+        activities: [],
+        requestKind: null,
+        context: null,
+        toolCallCount: 0,
+        hasThread: false,
+        startedAt: null,
+        completedAt: null,
+        updatedAt: null,
+        sessionId: '',
+        teamTitle: '',
+      }
+      const col = i % 3 === 0 ? BRAND_META[primaryBrand].primary : i % 3 === 1 ? BRAND_META[primaryBrand].secondary : NEURAL_PALETTE.run
+      const node = makeNeuralAdapter(fakeAgent, primaryBrand, 'received', 2.4, ph, col, i)
+      node.decorative = true
+      decorVerts.push({
+        agent: fakeAgent,
+        kind: 'shell',
+        decorative: true,
+        order: i,
+        brand: primaryBrand,
+        neuralStatus: 'received',
+        working: false,
+        urgent: false,
+        orbitLive: false,
+        teamColor: col,
+        statusColor: col,
+        brandColor: col,
+        radius: 2.4,
+        phase: ph,
+        ux: Math.cos(ph) * rRing * 0.96,
+        uy: Math.sin(ph) * rRing * 0.96,
+        uz: zUnit * 0.96,
+        driftSpd: 0,
+        driftAmp: 0,
+        baseAng: ph,
+        curAng: ph,
+        orbitF: 1,
+        orbitIncX: 0,
+        orbitIncY: 0,
+        orbitDir: 1,
+        orbitVel: 0,
+        wobblePh: ph,
+        homeX: 0,
+        homeY: 0,
+        homeZ: 0,
+        homeScale: 1,
+        x: 0,
+        y: 0,
+        z: 0,
+        orbitScale: 1,
+        tw: 1.0 + (i % 4) * 0.35,
+        neuralNode: node,
+      })
+    }
+  }
+
+  const activeMeshVerts = shellWorkers.length ? shellWorkers : decorVerts
+  const meshCap = Math.min(activeMeshVerts.length, 115)
+  const meshSample: OrbPoint[] = []
+  if (activeMeshVerts.length <= meshCap) {
+    meshSample.push(...activeMeshVerts)
+  } else {
+    const stride = activeMeshVerts.length / meshCap
+    for (let i = 0; i < meshCap; i++) meshSample.push(activeMeshVerts[Math.floor(i * stride)])
+  }
+
+  const kNeighbors = meshSample.length > 26 ? 3 : 2
+  const maxDist2 = Math.pow(meshSample.length > 26 ? 0.95 : 1.25, 2)
+  const edgeKeys = new Set<string>()
+  const shellEdges: OrbShellEdge[] = []
+  for (let i = 0; i < meshSample.length; i++) {
+    const a = meshSample[i]
+    const cand: { j: number; d2: number }[] = []
+    for (let j = 0; j < meshSample.length; j++) {
+      if (i === j) continue
+      const b = meshSample[j]
+      const dx = a.ux - b.ux, dy = a.uy - b.uy, dz = a.uz - b.uz
+      const d2 = dx * dx + dy * dy + dz * dz
+      if (d2 <= maxDist2) cand.push({ j, d2 })
+    }
+    cand.sort((u, v) => u.d2 - v.d2)
+    for (let m = 0; m < Math.min(kNeighbors, cand.length); m++) {
+      const j = cand[m].j
+      const key = i < j ? `${i}-${j}` : `${j}-${i}`
+      if (edgeKeys.has(key)) continue
+      edgeKeys.add(key)
+      shellEdges.push({ a: meshSample[i], b: meshSample[j] })
+    }
+  }
+
+  const spokeStride = Math.max(1, Math.floor(meshSample.length / 26))
+  const shellSpokes: OrbPoint[] = []
+  for (let i = 0; i < meshSample.length; i += spokeStride) shellSpokes.push(meshSample[i])
+
+  const shellChords: OrbShellChord[] = []
+  if (meshSample.length >= 4) {
+    const chordCount = Math.min(14, Math.max(6, Math.floor(meshSample.length * 0.45)))
+    for (let k = 0; k < chordCount; k++) {
+      const i = Math.floor((k * meshSample.length) / chordCount)
+      const j = (i + Math.max(2, Math.floor(meshSample.length * 0.43))) % meshSample.length
+      if (i === j) continue
+      const a = meshSample[i], b = meshSample[j]
+      const seed = `${a.agent.id}-${b.agent.id}`
+      shellChords.push({
+        a,
+        b,
+        spd: 2.0 + hash01(`${seed}cs`) * 2.8,
+        ph: hash01(`${seed}cp`) * TAU,
+        col: a.urgent || b.urgent ? NEURAL_PALETTE.fail : b.brandColor,
+      })
+    }
+  }
+
+  const moteRand = prng(Math.max(1, Math.floor(hash01(core[0]?.agent.id ?? 'orb') * 999983)))
+  const motes: OrbMote[] = Array.from({ length: 14 }, (_, idx) => ({
+    tiltX: (moteRand() - 0.5) * 2.4,
+    tiltY: (moteRand() - 0.5) * 2.4,
+    tiltZ: (moteRand() - 0.5) * 2.4,
+    spd: (idx % 2 === 0 ? 1 : -1) * (1.35 + moteRand() * 1.6),
+    ph: moteRand() * TAU,
+    rF: 0.88 + moteRand() * 0.28,
+    col: idx % 4 === 0 ? NEURAL_PALETTE.lead : idx % 3 === 0 ? NEURAL_PALETTE.think : NEURAL_PALETTE.run,
+  }))
+
+  const realWorkers = [...orbitWorkers, ...shellWorkers]
+  const points = [...shellWorkers, ...orbitWorkers, ...core]
+  const links: OrbLink[] = []
+  for (const point of realWorkers) {
+    const parent = point.agent.parentId ? byId.get(point.agent.parentId) : undefined
+    if (parent) {
+      links.push({
+        point,
+        parent,
+        side: hash01(`${point.agent.id}ls`) < 0.5 ? -1 : 1,
+        bend: 0.14 + hash01(`${point.agent.id}lb`) * 0.14,
+        period: 1.9 + hash01(`${point.agent.id}lp`) * 0.9,
+        seed: hash01(`${point.agent.id}lph`),
+      })
+    }
+  }
+
+  const resolvedCross: OrbCrossEdge[] = []
+  const resolvedCrossKeys = new Set<string>()
+  for (const cl of crossLinks) {
+    const from = byId.get(cl.fromId)
+    const to = byId.get(cl.toId)
+    if (from && to && from !== to) {
+      resolvedCross.push({ from, to, kind: cl.kind })
+      resolvedCrossKeys.add(`${from.agent.sessionId}\0${to.agent.sessionId}`)
+    }
+  }
+
+  // Pin borrowed sub-agents pulled out toward the borrowing New Lead without moving or orbiting Leads.
+  const leadBySession = new Map<string, OrbPoint>()
+  for (const c of core) leadBySession.set(c.agent.sessionId, c)
+  for (const edge of resolvedCross) {
+    const hostLead = leadBySession.get(edge.from.agent.sessionId)
+    if (!hostLead || hostLead.agent.sessionId === edge.to.agent.sessionId) continue
+    if (edge.to.kind !== 'core') edge.to.pinnedBy = hostLead
+  }
+
+  const movingWorkers = realWorkers.filter(point => point.working)
+  const hasWorking = movingWorkers.length > 0 || core.some(point => point.working)
+
+  const scene: OrbConstellationScene = {
+    points,
+    links,
+    byId,
+    core,
+    movingWorkers,
+    orbitWorkers,
+    shellWorkers,
+    decorVerts,
+    shellEdges,
+    shellSpokes,
+    shellChords,
+    motes,
+    crossEdges: resolvedCross,
+    hasWorking,
+  }
+
+  // Capture deterministic 3D rest snapshot into (homeX, homeY, homeZ, homeScale)
+  projectScene(scene, STILL_T, false, 0, 0)
+  for (const pt of [...scene.points, ...scene.decorVerts]) {
+    pt.homeX = pt.x
+    pt.homeY = pt.y
+    pt.homeZ = pt.z
+    pt.homeScale = pt.orbitScale
+  }
+
+  return scene
+}
+
+function projectScene(
+  scene: OrbConstellationScene,
+  T: number,
+  live: boolean,
+  viewTiltX: number,
+  viewTiltY: number,
+): void {
+  const coreCount = scene.core.length
+  const coreR = coreCount <= 1 ? 0 : clamp(8 + Math.sqrt(coreCount) * 3.4, 11, 22)
+  const cRy = (live ? T * 0.18 : 0.25) + viewTiltY
+  const cRx = 0.22 + viewTiltX
+  const cosCY = Math.cos(cRy), sinCY = Math.sin(cRy)
+  const cosCX = Math.cos(cRx), sinCX = Math.sin(cRx)
+
+  for (const p of scene.core) {
+    const x1 = p.ux * coreR * cosCY + p.uz * coreR * sinCY
+    const z1 = -p.ux * coreR * sinCY + p.uz * coreR * cosCY
+    const y2 = p.uy * coreR * cosCX - z1 * sinCX
+    const z2 = p.uy * coreR * sinCX + z1 * cosCX
+    const driftX = live ? Math.sin(T * p.driftSpd + p.phase) * p.driftAmp : 0
+    const driftY = live ? Math.cos(T * p.driftSpd * 0.83 + p.phase * 1.4) * p.driftAmp * 0.82 : 0
+    const driftZ = live ? Math.sin(T * p.driftSpd * 0.71 + p.phase * 0.7) * 0.28 : 0
+    const nz = clamp(z2 / Math.max(1, Math.max(coreR, 18)) + driftZ, -1, 1)
+    const persp = 1 / (1 - nz * 0.18)
+    p.x = x1 * persp + driftX
+    p.y = y2 * persp + driftY
+    p.z = nz
+    p.orbitScale = (coreCount <= 1 ? 1 : clamp(0.88 / Math.pow(coreCount, 0.23), 0.42, 0.74)) * (0.86 + ((nz + 1) * 0.5) * 0.28)
+  }
+
+  const ry = -(live ? T * 0.30 : STILL_T * 0.08) + viewTiltY
+  const rx = 0.28 + (live ? Math.sin(T * 0.40) * 0.20 : 0) + viewTiltX
+  const rz = -0.15 + (live ? Math.cos(T * 0.29) * 0.12 : 0)
+  const cyR = Math.cos(ry), syR = Math.sin(ry)
+  const cxR = Math.cos(rx), sxR = Math.sin(rx)
+  const czR = Math.cos(rz), szR = Math.sin(rz)
+
+  const projectShellVert = (v: OrbPoint) => {
+    const wave = live
+      ? 1 + Math.sin(T * (1.7 + (v.order % 5) * 0.42) + v.phase * 2.0) * 0.055 + Math.cos(T * 2.9 + v.ux * 4.2 + v.uy * 3.1) * 0.028
+      : 1
+    const vx = v.ux * SHELL_R * wave
+    const vy = v.uy * SHELL_R * wave
+    const vz = v.uz * SHELL_R * wave
+    const x1 = vx * cyR + vz * syR
+    const z1 = -vx * syR + vz * cyR
+    const y2 = vy * cxR - z1 * sxR
+    const z2 = vy * sxR + z1 * cxR
+    const x3 = x1 * czR - y2 * szR
+    const y3 = x1 * szR + y2 * czR
+    const normZ = z2 / SHELL_R
+    const persp = 1 / (1 - clamp(normZ, -1.2, 1.2) * 0.22)
+    v.x = x3 * persp
+    v.y = y3 * persp
+    v.z = clamp(normZ, -1, 1)
+    v.orbitScale = 0.72 + ((v.z + 1) * 0.5) * 0.44
+  }
+  for (const v of scene.shellWorkers) projectShellVert(v)
+  for (const v of scene.decorVerts) projectShellVert(v)
+
+  for (const p of scene.orbitWorkers) {
+    const wobble = live ? Math.sin(T * 0.9 + p.wobblePh) * 0.05 : 0
+    p.curAng = p.baseAng + (live ? T * p.orbitVel * p.orbitDir + wobble : 0)
+    const effIncY = p.orbitIncY + (live ? Math.sin(T * 0.24 + p.phase) * 0.14 : 0)
+    ;[p.x, p.y, p.z, p.orbitScale] = orbitPoint3D(0, 0, ORBIT_RX, ORBIT_RY, false, p.orbitF, p.orbitIncX, effIncY, p.curAng, viewTiltX, viewTiltY)
+    p.neuralNode.x = p.x
+    p.neuralNode.y = p.y
+    p.neuralNode.orbitZ = p.z
+    p.neuralNode.orbitScale = p.orbitScale
+    p.neuralNode.curAng = p.curAng
+  }
+
+  // Pull borrowed sub-agents toward the borrowing New Lead (pinned between owner shell and borrowing Lead)
+  for (const p of [...scene.orbitWorkers, ...scene.shellWorkers]) {
+    const host = p.pinnedBy
+    if (!host) continue
+    p.pinnedFromOriginX = p.x
+    p.pinnedFromOriginY = p.y
+    const dx = p.x - host.x
+    const dy = p.y - host.y
+    const dist = Math.hypot(dx, dy) || 1
+    const ux = dx / dist
+    const uy = dy / dist
+    const nx = -uy
+    const ny = ux
+    const pullDist = clamp(dist * 0.48, 28, Math.max(28, dist - 14))
+    const sway = live ? Math.sin(T * 2.3 + p.phase) * 1.8 : 0
+    let pinX = host.x + ux * pullDist + nx * sway
+    let pinY = host.y + uy * pullDist + ny * sway
+    const minCoreClear = Math.max(30, Math.hypot(host.x, host.y) + 18)
+    const pinRad = Math.hypot(pinX, pinY)
+    if (pinRad < minCoreClear) {
+      const rx = pinRad > 0.5 ? pinX / pinRad : ux
+      const ry = pinRad > 0.5 ? pinY / pinRad : uy
+      pinX = rx * minCoreClear
+      pinY = ry * minCoreClear
+    }
+    p.x = pinX
+    p.y = pinY
+    p.z = Math.max(0.75, p.z)
+    p.orbitScale = Math.max(p.orbitScale, 1.12)
+    p.neuralNode.x = p.x
+    p.neuralNode.y = p.y
+    p.neuralNode.orbitZ = p.z
+    p.neuralNode.orbitScale = p.orbitScale
+  }
+}
+
+export function stepOrbConstellation(
+  scene: OrbConstellationScene,
+  time: number | null,
+  viewTiltX = 0,
+  viewTiltY = 0,
+): void {
+  if (time === null) {
+    for (const pt of [...scene.points, ...scene.decorVerts]) {
+      pt.x = pt.homeX
+      pt.y = pt.homeY
+      pt.z = pt.homeZ
+      pt.orbitScale = pt.homeScale
+      pt.curAng = pt.baseAng
+      pt.neuralNode.x = pt.homeX
+      pt.neuralNode.y = pt.homeY
+      pt.neuralNode.orbitZ = pt.homeZ
+      pt.neuralNode.orbitScale = pt.homeScale
+      pt.neuralNode.curAng = pt.baseAng
+    }
+    return
+  }
+  projectScene(scene, time, true, viewTiltX, viewTiltY)
+}
+
+function projectMote(m: OrbMote, ang: number): [number, number, number] {
+  const rad = SHELL_R * m.rF
+  const px = rad * Math.cos(ang), pz = rad * Math.sin(ang)
+  const cyR = Math.cos(m.tiltY), syR = Math.sin(m.tiltY)
+  const cxR = Math.cos(m.tiltX), sxR = Math.sin(m.tiltX)
+  const czR = Math.cos(m.tiltZ), szR = Math.sin(m.tiltZ)
+  const x1 = px * cyR + pz * syR
+  const z1 = -px * syR + pz * cyR
+  const y2 = -z1 * sxR
+  const z2 = z1 * cxR
+  const x3 = x1 * czR - y2 * szR
+  const y3 = x1 * szR + y2 * czR
+  const normZ = z2 / SHELL_R
+  const persp = 1 / (1 - clamp(normZ, -1.2, 1.2) * 0.22)
+  return [x3 * persp, y3 * persp, clamp(normZ, -1, 1)]
+}
+
+function drawOrbOrbitalTracks(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  T: number,
+  live: boolean,
+  baseAlpha: number,
+  hemisphere: 'back' | 'front',
+  viewTiltX: number,
+  viewTiltY: number,
+): void {
+  if (!scene.orbitWorkers.length) return
+  const isBack = hemisphere === 'back'
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.lineWidth = isBack ? 0.55 : 0.9
+  ctx.setLineDash(isBack ? [2, 5] : [])
+  const stride = scene.orbitWorkers.length > 14 ? 2 : 1
+  for (let w = 0; w < scene.orbitWorkers.length; w += stride) {
+    const p = scene.orbitWorkers[w]
+    if (p.pinnedBy) continue
+    const col = p.brand !== 'generic' ? p.brandColor : p.teamColor
+    const effIncY = p.orbitIncY + (live ? Math.sin(T * 0.24 + p.phase) * 0.14 : 0)
+    ctx.strokeStyle = col
+    ctx.globalAlpha = baseAlpha * (isBack ? 0.075 : 0.22) * (p.orbitLive ? 1 : 0.6)
+    ctx.beginPath()
+    let open = false
+    for (let i = 0; i <= 36; i++) {
+      const a = (i / 36) * TAU
+      const [ox, oy, oz] = orbitPoint3D(0, 0, ORBIT_RX, ORBIT_RY, false, p.orbitF, p.orbitIncX, effIncY, a, viewTiltX, viewTiltY)
+      if (isBack ? oz < 0 : oz >= 0) {
+        if (!open) { ctx.moveTo(ox, oy); open = true }
+        else ctx.lineTo(ox, oy)
+      } else {
+        open = false
+      }
+    }
+    ctx.stroke()
+  }
+  ctx.setLineDash([])
+}
+
+function drawOrbOuterPass(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  T: number,
+  live: boolean,
+  focus: OrbPoint | undefined,
+  baseAlpha: number,
+  dpr: number,
+  hemisphere: 'back' | 'front',
+  viewTiltX: number,
+  viewTiltY: number,
+): void {
+  const isBack = hemisphere === 'back'
+  ctx.globalCompositeOperation = 'lighter'
+
+  // Delegation links between parent (Lead or sub-lead) and outer orbiting workers
+  for (const { point, parent, side, bend, period, seed } of scene.links) {
+    if (point.kind !== 'orbit') continue
+    if (isBack ? point.z >= 0 : point.z < 0) continue
+    const sameTeam = !focus || focus.agent.sessionId === point.agent.sessionId
+    const direct = focus === point || focus === parent
+    const linkDim = direct ? 1.25 : sameTeam ? (focus ? 0.85 : point.orbitLive ? 0.56 : 0.28) : 0.12
+    const depthFade = 0.36 + ((point.z + 1) * 0.5) * 0.64
+    const dx = point.x - parent.x, dy = point.y - parent.y
+    const len = Math.hypot(dx, dy) || 1
+    const nx = (-dy / len) * side, ny = (dx / len) * side
+    const mx = (parent.x + point.x) * 0.5 + nx * bend * len
+    const my = (parent.y + point.y) * 0.5 + ny * bend * len
+    const col = direct ? mixHex(point.statusColor, '#ffffff', 0.35) : point.urgent || point.orbitLive ? point.statusColor : point.teamColor
+
+    ctx.strokeStyle = col
+    ctx.lineWidth = direct ? 1.35 : (isBack ? 0.72 : 0.98)
+    ctx.globalAlpha = baseAlpha * clamp(linkDim * depthFade, 0, 1)
+    if (!point.orbitLive && !direct) ctx.setLineDash([2.5, 3.5])
+    ctx.beginPath()
+    ctx.moveTo(parent.x, parent.y)
+    ctx.quadraticCurveTo(mx, my, point.x, point.y)
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    if (live && (point.orbitLive || direct)) {
+      const ph = ((T / period + seed) % 1 + 1) % 1
+      const tPos = point.neuralStatus === 'sent' ? 1 - ph : ph
+      const w = 1 - tPos
+      const sx = w * w * parent.x + 2 * w * tPos * mx + tPos * tPos * point.x
+      const sy = w * w * parent.y + 2 * w * tPos * my + tPos * tPos * point.y
+      blit(ctx, pinS(col, dpr), sx, sy, (direct ? 13 : 9.5) * point.orbitScale, baseAlpha * clamp(linkDim * depthFade * 1.1, 0, 1))
+    }
+  }
+
+  const ordered = scene.orbitWorkers
+    .filter(p => (isBack ? p.z < 0 : p.z >= 0))
+    .sort((a, b) => a.z - b.z)
+
+  // Curved 3D orbital comet tails
+  ctx.lineCap = 'round'
+  for (const p of ordered) {
+    const sameTeam = !focus || focus.agent.sessionId === p.agent.sessionId
+    const depthFade = 0.36 + ((p.z + 1) * 0.5) * 0.64
+    const dm = (p.urgent ? Math.max(0.55, sameTeam ? 1 : 0.25) : sameTeam ? 1 : 0.16) * depthFade * baseAlpha
+    const effIncY = p.orbitIncY + (live ? Math.sin(T * 0.24 + p.phase) * 0.14 : 0)
+    const arcLen = p.orbitLive ? 0.5 : 0.28
+    for (let s = 0; s < 10; s++) {
+      const a0 = p.curAng - arcLen * p.orbitDir * (1 - s / 10)
+      const a1 = p.curAng - arcLen * p.orbitDir * (1 - (s + 1) / 10)
+      const [wx0, wy0] = orbitPoint3D(0, 0, ORBIT_RX, ORBIT_RY, false, p.orbitF, p.orbitIncX, effIncY, a0, viewTiltX, viewTiltY)
+      const [wx1, wy1] = orbitPoint3D(0, 0, ORBIT_RX, ORBIT_RY, false, p.orbitF, p.orbitIncX, effIncY, a1, viewTiltX, viewTiltY)
+      const q = (s + 1) / 10
+      ctx.strokeStyle = p.orbitLive || p.urgent ? p.statusColor : p.brandColor
+      ctx.globalAlpha = 0.36 * q * q * dm
+      ctx.lineWidth = (0.4 + 0.75 * q) * p.orbitScale
+      ctx.beginPath()
+      ctx.moveTo(wx0, wy0)
+      ctx.lineTo(wx1, wy1)
+      ctx.stroke()
+    }
+  }
+
+  // Outer 3D node glows, brand glyphs, and spinning active auras
+  for (const p of ordered) {
+    const sameTeam = !focus || focus.agent.sessionId === p.agent.sessionId
+    const isSel = focus === p
+    const depthFade = 0.36 + ((p.z + 1) * 0.5) * 0.64
+    const dm = (isSel ? 1 : sameTeam ? 1 : 0.18) * depthFade * baseAlpha
+    const col = p.urgent || p.working ? p.statusColor : p.brandColor
+    const glowScale = p.orbitScale * (isSel ? 1.25 : 1)
+    const ph = p.phase
+
+    ctx.globalCompositeOperation = 'lighter'
+    if (isAskStatus(p.neuralStatus)) {
+      blit(ctx, glowS(NEURAL_PALETTE.ask, dpr), p.x, p.y, 44 * glowScale, 0.45 * dm)
+      ctx.strokeStyle = NEURAL_PALETTE.ask
+      ctx.lineWidth = 0.9
+      for (let i = 0; i < 2; i++) {
+        const q = live ? ((T / 2.6 + i * 0.5) % 1) : 0.35 + i * 0.35
+        ctx.globalAlpha = 0.55 * (1 - q) * dm
+        ctx.beginPath()
+        ctx.arc(p.x, p.y, p.radius * p.orbitScale + q * 12, 0, TAU)
+        ctx.stroke()
+      }
+    } else {
+      blit(ctx, glowS(col, dpr), p.x, p.y, (p.orbitLive ? 30 : 20) * glowScale, (p.orbitLive ? 0.34 : 0.22) * dm)
+    }
+
+    blit(ctx, pinS(col, dpr), p.x, p.y, 14 * glowScale, 0.95 * dm)
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.globalAlpha = dm
+    ctx.fillStyle = p.urgent ? p.statusColor : mixHex(col, '#ffffff', 0.65)
+    ctx.beginPath()
+    ctx.arc(p.x, p.y, 2.0 * p.orbitScale, 0, TAU)
+    ctx.fill()
+
+    drawBrandNodeGlyph(ctx, p.neuralNode, p.statusColor, isSel, T, live, 0.5, dm, 0.68)
+
+    if (p.working && live) {
+      ctx.globalCompositeOperation = 'lighter'
+      const spin = T * (p.neuralStatus === 'thinking' ? 1.1 : 2.1) + ph
+      ctx.strokeStyle = p.statusColor
+      ctx.lineWidth = 0.95 * p.orbitScale
+      ctx.globalAlpha = 0.72 * dm
+      const ar = p.radius * p.orbitScale + 2.5
+      for (let i = 0; i < 2; i++) {
+        const a0 = spin + i * Math.PI
+        ctx.beginPath()
+        ctx.arc(p.x, p.y, ar, a0, a0 + 1.05)
+        ctx.stroke()
+      }
+    }
+  }
+}
+
+function drawOrbShellHalf(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  T: number,
+  live: boolean,
+  focus: OrbPoint | undefined,
+  baseAlpha: number,
+  dpr: number,
+  hemisphere: 'back' | 'front',
+): void {
+  const isBack = hemisphere === 'back'
+  const verts = scene.shellWorkers.length ? scene.shellWorkers : scene.decorVerts
+  const hasFocus = Boolean(focus && !focus.decorative)
+  ctx.globalCompositeOperation = 'lighter'
+
+  // Subtle 3D geodesic gyroscopic rings behind the sphere
+  if (isBack) {
+    const gyros = [
+      [-0.32, 0.36, 0.13, 0.22, 0.98, false, NEURAL_PALETTE.run],
+      [0.58, 0.40, 0.10, -0.29, 1.05, true, NEURAL_PALETTE.lead],
+      [-0.95, 0.35, 0.08, -0.18, 1.08, false, NEURAL_PALETTE.think],
+    ] as const
+    for (const [tilt, sq, alpha, spin, radF, dashed, col] of gyros) {
+      ctx.save()
+      ctx.rotate(tilt + (live ? T * spin : 0))
+      ctx.scale(1, sq)
+      ctx.strokeStyle = col
+      ctx.lineWidth = 0.6
+      if (dashed) ctx.setLineDash([3, 5])
+      ctx.globalAlpha = baseAlpha * (hasFocus ? alpha * 0.45 : alpha)
+      ctx.beginPath()
+      ctx.arc(0, 0, SHELL_R * radF, 0, TAU)
+      ctx.stroke()
+      if (dashed) ctx.setLineDash([])
+      ctx.restore()
+    }
+  }
+
+  // Geodesic mesh edges split cleanly by back vs front Z
+  ctx.lineCap = 'round'
+  for (const e of scene.shellEdges) {
+    const az = (e.a.z + e.b.z) * 0.5
+    if (isBack ? az >= 0 : az < 0) continue
+    const depth = clamp((az + 1) * 0.5, 0, 1)
+    const sameFocus = focus && (e.a.agent.sessionId === focus.agent.sessionId || e.b.agent.sessionId === focus.agent.sessionId)
+    const hitFocus = focus && (e.a === focus || e.b === focus)
+    const edgeDim = hitFocus ? 1.4 : !hasFocus ? 1 : sameFocus ? 0.9 : 0.2
+    ctx.strokeStyle = hitFocus ? NEURAL_PALETTE.lead : mixHex(e.a.brandColor, e.b.brandColor, 0.5)
+    ctx.lineWidth = hitFocus ? 1.05 : isBack ? 0.5 : 0.78
+    ctx.globalAlpha = baseAlpha * edgeDim * (isBack ? 0.05 + depth * 0.1 : 0.18 + depth * 0.32)
+    ctx.beginPath()
+    ctx.moveTo(e.a.x, e.a.y)
+    ctx.lineTo(e.b.x, e.b.y)
+    ctx.stroke()
+  }
+
+  // Inner parent-Lead spokes anchored directly to each shell node's own session Lead (or center if decorative)
+  for (const v of scene.shellSpokes) {
+    if (isBack ? v.z >= 0 : v.z < 0) continue
+    const parent = v.agent.parentId ? scene.byId.get(v.agent.parentId) : undefined
+    const px = parent?.x ?? 0
+    const py = parent?.y ?? 0
+    const sameFocus = focus && v.agent.sessionId === focus.agent.sessionId
+    ctx.strokeStyle = mixHex(parent?.brandColor ?? NEURAL_PALETTE.lead, v.brandColor, 0.45)
+    ctx.lineWidth = 0.55
+    ctx.globalAlpha = baseAlpha * (!hasFocus ? 1 : sameFocus ? 1 : 0.18) * (isBack ? 0.09 : 0.17)
+    ctx.beginPath()
+    ctx.moveTo(px, py)
+    ctx.lineTo(v.x, v.y)
+    ctx.stroke()
+  }
+
+  if (isBack && live) {
+    for (const ch of scene.shellChords) {
+      const burst = Math.pow(Math.max(0, Math.sin(T * ch.spd + ch.ph)), 5)
+      if (burst <= 0.12) continue
+      ctx.strokeStyle = ch.col
+      ctx.lineWidth = 0.6
+      ctx.globalAlpha = baseAlpha * burst * 0.34
+      ctx.beginPath()
+      ctx.moveTo(ch.a.x, ch.a.y)
+      ctx.lineTo(ch.b.x, ch.b.y)
+      ctx.stroke()
+    }
+  }
+
+  if (!isBack && live) {
+    if (scene.shellEdges.length) {
+      const stride = Math.max(1, Math.floor(scene.shellEdges.length / 12))
+      for (let i = 0; i < scene.shellEdges.length; i += stride) {
+        const e = scene.shellEdges[i]
+        const speed = 0.95 + (i % 5) * 0.25
+        const ph = ((T * speed + i * 0.37) % 1 + 1) % 1
+        const tPos = i % 2 === 0 ? ph : 1 - ph
+        const hx = e.a.x + (e.b.x - e.a.x) * tPos
+        const hy = e.a.y + (e.b.y - e.a.y) * tPos
+        const depthAlpha = 0.3 + clamp(((e.a.z + e.b.z) * 0.5 + 1) * 0.5, 0, 1) * 0.65
+        blit(ctx, pinS(e.a.brandColor, dpr), hx, hy, 7, baseAlpha * depthAlpha * 0.85)
+      }
+    }
+
+    for (const m of scene.motes) {
+      const ang = T * m.spd + m.ph
+      const [mx, my, mz] = projectMote(m, ang)
+      const [px, py] = projectMote(m, ang - (m.spd > 0 ? 0.15 : -0.15))
+      const depthAlpha = 0.26 + clamp((mz + 1) * 0.5, 0, 1) * 0.65
+      ctx.strokeStyle = m.col
+      ctx.lineWidth = 0.75
+      ctx.globalAlpha = baseAlpha * depthAlpha * 0.5
+      ctx.beginPath()
+      ctx.moveTo(px, py)
+      ctx.lineTo(mx, my)
+      ctx.stroke()
+      blit(ctx, pinS(m.col, dpr), mx, my, 5.5 + depthAlpha * 2, baseAlpha * depthAlpha * 0.88)
+    }
+  }
+
+  const sortedVerts = verts
+    .filter(v => (isBack ? v.z < 0 : v.z >= 0))
+    .sort((a, b) => a.z - b.z)
+
+  const denseVertScale = clamp(Math.sqrt(120 / Math.max(40, verts.length)), 0.56, 1)
+  for (const v of sortedVerts) {
+    const depth = clamp((v.z + 1) * 0.5, 0, 1)
+    const isSel = focus === v
+    const sameFocus = focus && v.agent.sessionId === focus.agent.sessionId
+    const dim = isSel ? 1 : !hasFocus ? 1 : sameFocus ? 0.95 : 0.2
+    const isFail = !v.decorative && v.neuralStatus === 'failed'
+    const col = isFail ? NEURAL_PALETTE.fail : v.brandColor
+    let alpha = (isBack ? 0.18 + depth * 0.26 : 0.38 + depth * 0.44) * dim * baseAlpha
+    if (v.tw && live) alpha *= 0.74 + 0.26 * Math.sin(T * v.tw * 1.4 + v.phase)
+    const ps = (isBack ? 4.8 + depth * 3.2 : 6.6 + depth * 4.8) * denseVertScale * (v.decorative ? 0.82 : 1) * (isSel ? 1.5 : 1)
+    blit(ctx, pinS(col, dpr), v.x, v.y, ps, clamp(alpha, 0, 1))
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.globalAlpha = clamp(alpha * 0.95, 0, 1)
+    ctx.fillStyle = isSel ? '#ffffff' : isFail ? NEURAL_PALETTE.fail : mixHex(col, '#ffffff', 0.55)
+    ctx.beginPath()
+    ctx.arc(v.x, v.y, (0.85 + depth * 0.78) * denseVertScale * (isSel ? 1.45 : 1), 0, TAU)
+    ctx.fill()
+    ctx.globalCompositeOperation = 'lighter'
+
+    if (isFail) {
+      const arm = 2.4
+      ctx.strokeStyle = NEURAL_PALETTE.fail
+      ctx.lineWidth = 0.85
+      ctx.globalAlpha = (0.55 + depth * 0.35) * dim * baseAlpha
+      ctx.beginPath()
+      ctx.moveTo(v.x - arm, v.y - arm)
+      ctx.lineTo(v.x + arm, v.y + arm)
+      ctx.moveTo(v.x + arm, v.y - arm)
+      ctx.lineTo(v.x - arm, v.y + arm)
+      ctx.stroke()
+    }
+  }
+}
+
+function drawOrbCoreLeads(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  T: number,
+  live: boolean,
+  focus: OrbPoint | undefined,
+  baseAlpha: number,
+  dpr: number,
+): void {
+  const orderedCore = [...scene.core].sort((a, b) => a.z - b.z)
+
+  // Subtle neural bridges inside the multi-Lead cluster
+  if (orderedCore.length > 1) {
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.lineCap = 'round'
+    for (let i = 0; i < orderedCore.length; i++) {
+      const a = orderedCore[i]
+      const b = orderedCore[(i + 1) % orderedCore.length]
+      const sameFocus = !focus || focus.agent.sessionId === a.agent.sessionId || focus.agent.sessionId === b.agent.sessionId
+      ctx.strokeStyle = mixHex(a.brandColor, b.brandColor, 0.5)
+      ctx.lineWidth = 0.7
+      ctx.globalAlpha = baseAlpha * (sameFocus ? 0.22 : 0.06)
+      ctx.beginPath()
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(b.x, b.y)
+      ctx.stroke()
+    }
+  }
+
+  for (const p of orderedCore) {
+    const sameTeam = !focus || focus.agent.sessionId === p.agent.sessionId
+    const isSel = focus === p
+    const dm = (isSel ? 1.15 : sameTeam ? 1 : 0.26) * baseAlpha
+    const sk = p.orbitScale * (isSel ? 1.25 : 1)
+    const br = live ? Math.sin(T * 1.4 + p.phase) : 0.35
+    const bCol = p.brandColor
+    const sCol = p.working || p.urgent ? p.statusColor : bCol
+
+    ctx.globalCompositeOperation = 'lighter'
+    blit(ctx, glowS(p.urgent ? p.statusColor : bCol, dpr), p.x, p.y, 72 * sk * (1 + 0.05 * br), Math.min(1, 0.44 * dm))
+
+    ctx.save()
+    ctx.translate(p.x, p.y)
+    ctx.rotate(live ? T * 0.16 + p.phase : p.phase)
+    const raySz = 56 * sk * (1 + 0.04 * br)
+    ctx.globalAlpha = Math.min(1, 0.62 * dm)
+    ctx.drawImage(rayS(bCol, dpr).c, -raySz / 2, -raySz / 2, raySz, raySz)
+    ctx.restore()
+
+    blit(ctx, pinS(bCol, dpr), p.x, p.y, 13 * sk, Math.min(1, 0.94 * dm))
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.globalAlpha = Math.min(1, dm)
+    ctx.fillStyle = '#fff9eb'
+    ctx.beginPath()
+    ctx.arc(p.x, p.y, 2.5 * sk, 0, TAU)
+    ctx.fill()
+
+    drawBrandLeadMark(ctx, p.x, p.y, sk * 0.72, p.brand, sCol, T, live, Math.min(1, dm), orderedCore.length <= 2 || isSel)
+
+    if (p.urgent || isSel) {
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.strokeStyle = isSel ? NEURAL_PALETTE.ivory : p.statusColor
+      ctx.lineWidth = isSel ? 1.3 : 1.05
+      ctx.globalAlpha = Math.min(1, 0.85 * dm)
+      ctx.beginPath()
+      ctx.arc(p.x, p.y, p.radius + 2.5, 0, TAU)
+      ctx.stroke()
+    }
+  }
+}
+
+function drawOrbCrossEdges(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  T: number,
+  live: boolean,
+  focus: OrbPoint | undefined,
+  baseAlpha: number,
+  dpr: number,
+): void {
+  if (!scene.crossEdges.length) return
+  for (let i = 0; i < scene.crossEdges.length; i++) {
+    const edge = scene.crossEdges[i]
+    const col = edge.kind === 'send' ? NEURAL_PALETTE.call : edge.kind === 'wait' ? NEURAL_PALETTE.ask : NEURAL_PALETTE.sent
+    const secondary = edge.kind === 'read' ? NEURAL_PALETTE.run : NEURAL_PALETTE.think
+    const sameFocus = !focus || focus === edge.from || focus === edge.to
+      || focus.agent.sessionId === edge.from.agent.sessionId || focus.agent.sessionId === edge.to.agent.sessionId
+    const dm = baseAlpha * (sameFocus ? 1 : 0.22)
+
+    if (edge.to.pinnedBy && edge.to.pinnedFromOriginX !== undefined && edge.to.pinnedFromOriginY !== undefined) {
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.strokeStyle = secondary
+      ctx.lineWidth = 0.75
+      ctx.globalAlpha = 0.36 * dm
+      ctx.setLineDash([2, 3])
+      ctx.beginPath()
+      ctx.moveTo(edge.to.pinnedFromOriginX, edge.to.pinnedFromOriginY)
+      ctx.lineTo(edge.to.x, edge.to.y)
+      ctx.stroke()
+      ctx.setLineDash([])
+    }
+
+    const dx = edge.to.x - edge.from.x, dy = edge.to.y - edge.from.y
+    const mx = (edge.from.x + edge.to.x) * 0.5 - dy * 0.24
+    const my = (edge.from.y + edge.to.y) * 0.5 + dx * 0.24
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.strokeStyle = col
+    ctx.lineWidth = edge.to.pinnedBy ? 1.4 : 1.1
+    ctx.globalAlpha = 0.8 * dm
+    if (!edge.to.pinnedBy) ctx.setLineDash([3, 3])
+    ctx.beginPath()
+    ctx.moveTo(edge.from.x, edge.from.y)
+    ctx.quadraticCurveTo(mx, my, edge.to.x, edge.to.y)
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    if (live) {
+      const ph = ((T * 0.65 + i * 0.31) % 1 + 1) % 1
+      const w = 1 - ph
+      const bx = w * w * edge.from.x + 2 * w * ph * mx + ph * ph * edge.to.x
+      const by = w * w * edge.from.y + 2 * w * ph * my + ph * ph * edge.to.y
+      blit(ctx, pinS(col, dpr), bx, by, 10, 0.92 * dm)
+    }
+
+    if (edge.to.pinnedBy) {
+      blit(ctx, glowS(edge.to.brandColor, dpr), edge.to.x, edge.to.y, 26, 0.36 * dm)
+      blit(ctx, pinS(col, dpr), edge.to.x, edge.to.y, 15, 0.96 * dm)
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = dm
+      ctx.fillStyle = mixHex(edge.to.brandColor, '#ffffff', 0.7)
+      ctx.beginPath()
+      ctx.arc(edge.to.x, edge.to.y, 2.3, 0, TAU)
+      ctx.fill()
+      drawBrandNodeGlyph(ctx, edge.to.neuralNode, col, true, T, live, 0.55, dm, 0.72)
+      drawPinLockReticle(
+        ctx,
+        edge.to.x,
+        edge.to.y,
+        Math.max(5.5, edge.to.radius * edge.to.orbitScale + 1.2),
+        col,
+        secondary,
+        T,
+        live,
+        0.94 * dm,
+      )
+    }
+  }
+}
+
+function drawHoverFocusCallout(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  focus: OrbPoint,
+  baseAlpha: number,
+  dpr: number,
+): void {
+  if (focus.decorative) return
+  const parent = focus.agent.parentId ? scene.byId.get(focus.agent.parentId) : undefined
+
+  // Spotlight bright parent/child delegation curves on hover so "who assigned whom" is unmistakable
+  ctx.globalCompositeOperation = 'lighter'
+  if (parent) {
+    const dx = focus.x - parent.x, dy = focus.y - parent.y
+    const mx = (parent.x + focus.x) * 0.5 - dy * 0.18
+    const my = (parent.y + focus.y) * 0.5 + dx * 0.18
+    ctx.strokeStyle = NEURAL_PALETTE.call
+    ctx.lineWidth = 1.65
+    ctx.globalAlpha = 0.95 * baseAlpha
+    ctx.beginPath()
+    ctx.moveTo(parent.x, parent.y)
+    ctx.quadraticCurveTo(mx, my, focus.x, focus.y)
+    ctx.stroke()
+    blit(ctx, pinS(parent.brandColor, dpr), parent.x, parent.y, 18, 0.95 * baseAlpha)
+  }
+
+  // Sleek dark-glass Neural Pill kept cleanly inside the floating Orb canvas bounds (x in [-124,124], y in [-164,106])
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.globalAlpha = baseAlpha
+  const fTitle = `600 10.5px ${SANS}`
+  const fSub = `600 8px ${MONO}`
+  const titleText = fitText(`${focus.agent.name} · ${focus.agent.role === 'lead' ? 'LEAD' : 'SUB'}`, fTitle, 194)
+  const subRaw = [
+    focus.agent.teamTitle,
+    parent ? `← ${parent.agent.name}` : null,
+    neuralStatusText(focus.neuralNode),
+  ].filter(Boolean).join(' · ')
+  const subText = fitText(subRaw, fSub, 198)
+  const w = Math.ceil(Math.max(measure(titleText, fTitle), measure(subText, fSub))) + 18
+  const h = 32
+  const px = clamp(focus.x - w / 2, -124, 124 - w)
+  const py = focus.y > -20
+    ? clamp(focus.y - focus.radius * focus.orbitScale - h - 10, -164, 106 - h)
+    : clamp(focus.y + focus.radius * focus.orbitScale + 10, -164, 106 - h)
+
+  const accent = focus.agent.role === 'lead' ? focus.brandColor : focus.statusColor
+  ctx.fillStyle = 'rgba(12, 14, 13, 0.94)'
+  roundRectPath(ctx, px, py, w, h, 5)
+  ctx.fill()
+  ctx.strokeStyle = rgba(accent, 0.72)
+  ctx.lineWidth = 1
+  ctx.stroke()
+
+  ctx.fillStyle = rgba(accent, 0.92)
+  roundRectPath(ctx, px + 2, py + 4, 2.5, h - 8, 1.2)
+  ctx.fill()
+
+  ctx.font = fTitle
+  ctx.fillStyle = NEURAL_PALETTE.ivory
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'alphabetic'
+  ctx.fillText(titleText, px + 8, py + 13)
+
+  ctx.font = fSub
+  ctx.fillStyle = mixHex(accent, '#ffffff', 0.22)
+  ctx.fillText(subText, px + 8, py + 25)
+}
+
+export function drawOrbConstellation(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  time: number | null,
+  hovered: string | null,
+  dpr = 1,
+  viewTiltX = 0,
+  viewTiltY = 0,
+  leadBursts: readonly OrbLeadBurst[] = [],
+): void {
+  const focus = hovered ? scene.byId.get(hovered) : undefined
+  const live = time !== null
+  const T = live ? time : STILL_T
+  stepOrbConstellation(scene, time, viewTiltX, viewTiltY)
+
+  ctx.save()
+  const baseAlpha = ctx.globalAlpha
+
+  // 0. Borderless radial atmospheric contrast smoke so additive web beams pop on both light and dark wallpapers
+  ctx.globalCompositeOperation = 'source-over'
+  blit(ctx, darkNebulaS(dpr), 0, 0, 214, baseAlpha * 0.88)
+
+  // 1-3. Back orbital tracks -> back outer swarm -> back geodesic shell
+  drawOrbOrbitalTracks(ctx, scene, T, live, baseAlpha, 'back', viewTiltX, viewTiltY)
+  drawOrbOuterPass(ctx, scene, T, live, focus, baseAlpha, dpr, 'back', viewTiltX, viewTiltY)
+  drawOrbShellHalf(ctx, scene, T, live, focus, baseAlpha, dpr, 'back')
+
+  // 4. Unified Multi-Lead 3D Core + cross-session tethers
+  drawOrbCoreLeads(ctx, scene, T, live, focus, baseAlpha, dpr)
+
+  // 5-7. Front geodesic shell -> front orbital tracks -> front outer swarm -> pinned cross-session tethers
+  drawOrbShellHalf(ctx, scene, T, live, focus, baseAlpha, dpr, 'front')
+  drawOrbOrbitalTracks(ctx, scene, T, live, baseAlpha, 'front', viewTiltX, viewTiltY)
+  drawOrbOuterPass(ctx, scene, T, live, focus, baseAlpha, dpr, 'front', viewTiltX, viewTiltY)
+  drawOrbCrossEdges(ctx, scene, T, live, focus, baseAlpha, dpr)
+
+  // 8. Lead start / finish / failure lifecycle bursts centered cleanly on each triggering Lead
+  if (leadBursts.length) {
+    for (const burst of leadBursts) {
+      const target = scene.byId.get(burst.leadId)
+      if (!target) continue
+      const effScale = Math.max(0.55, target.orbitScale)
+      drawLeadBurst(ctx, target.x, target.y, 44 * Math.max(0.65, target.orbitScale), effScale, burst.effect, T, dpr, baseAlpha)
+    }
+  }
+
+  // 9. Hover delegation beam + glass pill callout
+  if (focus) drawHoverFocusCallout(ctx, scene, focus, baseAlpha, dpr)
+
+  ctx.restore()
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.globalAlpha = 1
+}
+
+function nearestHit(candidates: OrbPoint[], x: number, y: number, pad: number): OrbPoint | undefined {
+  let best: OrbPoint | undefined
+  let bestDist = Infinity
+  for (const p of candidates) {
+    if (p.decorative) continue
+    const d = Math.hypot(p.x - x, p.y - y)
+    const hitR = p.radius * Math.max(0.85, p.orbitScale) + pad
+    if (d <= hitR && d < bestDist) {
+      bestDist = d
+      best = p
+    }
+  }
+  return best
+}
+
+export function hitOrbConstellation(scene: OrbConstellationScene, x: number, y: number): OrbGraphAgent | null {
+  const frontPinned = [...scene.orbitWorkers, ...scene.shellWorkers]
+    .filter(p => Boolean(p.pinnedBy) && p.z >= 0)
+    .sort((a, b) => b.z - a.z)
+  const hitFrontPinned = nearestHit(frontPinned, x, y, 7)
+  if (hitFrontPinned) return hitFrontPinned.agent
+
+  const frontOrbit = scene.orbitWorkers.filter(p => p.z >= 0).sort((a, b) => b.z - a.z)
+  const hitFrontOrbit = nearestHit(frontOrbit, x, y, 6)
+  if (hitFrontOrbit) return hitFrontOrbit.agent
+
+  const frontShell = scene.shellWorkers.filter(p => p.z >= 0).sort((a, b) => b.z - a.z)
+  const hitFrontShell = nearestHit(frontShell, x, y, 6)
+  if (hitFrontShell) return hitFrontShell.agent
+
+  const hitCore = nearestHit([...scene.core].sort((a, b) => b.z - a.z), x, y, 5)
+  if (hitCore) return hitCore.agent
+
+  const backOrbit = scene.orbitWorkers.filter(p => p.z < 0).sort((a, b) => b.z - a.z)
+  const hitBackOrbit = nearestHit(backOrbit, x, y, 5)
+  if (hitBackOrbit) return hitBackOrbit.agent
+
+  const backShell = scene.shellWorkers.filter(p => p.z < 0).sort((a, b) => b.z - a.z)
+  const hitBackShell = nearestHit(backShell, x, y, 4.5)
+  return hitBackShell?.agent ?? null
+}

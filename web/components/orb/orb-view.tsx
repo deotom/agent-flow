@@ -1,18 +1,26 @@
 'use client'
 /**
- * Orb mode: a floating portrait and status for the current team.
+ * Orb mode: a transparent, floating graph of the workspace.
  * Desktop hooks (drag, click-through, open full view, menu) come from the orb preload when present.
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTeamFeed, type TeamReply } from '@/hooks/use-team-feed'
-import { orbSummary, pickOrbTeam, type OrbSummary } from '@/lib/orb-model'
-import {drawOfficeAvatar} from '@/components/agent-visualizer/office/office-art'
-import type {OfficeAppearance} from '@/lib/office-types'
-import {useOfficeAvatarArt} from '@/components/agent-visualizer/office/use-office-avatar-art'
-import {useOfficeIdentities} from '@/components/agent-visualizer/office/use-office-identities'
-import {officeAppearance,officeKey} from '@/lib/office-model'
-import type { TeamAgentRow, TeamAgentStatus } from '@/lib/team-types'
-import { STATUS_LABEL } from '@/lib/team-model'
+import { buildOrbGraph, orbOverview, type OrbOverview } from '@/lib/orb-model'
+import { isWorking, statusText } from '@/lib/team-model'
+import type { TeamAgentStatus } from '@/lib/team-types'
+import {
+  BRAND_META,
+  LEAD_COMPLETE_DURATION_SEC,
+  LEAD_FAIL_DURATION_SEC,
+  LEAD_IGNITE_DURATION_SEC,
+  NEURAL_PALETTE,
+  hash01,
+  resolveBrand,
+  rgba,
+  statusColor,
+  type LeadTransition,
+} from '../agent-visualizer/canvas/neural-shell/types'
+import { ORB_RADIUS, drawOrbConstellation, hitOrbConstellation, layoutOrbConstellation, type OrbLeadBurst } from './orb-constellation'
 import { PromptBar } from '@/components/prompt/prompt-bar'
 import { canNotifyDesktop, canSendPrompts, notifyDesktop } from '@/lib/desktop-actions'
 import { collectAttentionAlerts, createAttentionTracker, formatAttentionNotification, readAttentionNotifyEnabled } from '@/lib/attention-notify'
@@ -31,9 +39,9 @@ interface OrbLayout { expanded: boolean; left: number; top: number; panel: 'belo
 declare global { interface Window { agentFlowOrb?: OrbDesktop } }
 
 export const ORB_SIZE = { width: 260, height: 330 }
-/** The top 60px hold the lead's latest reply; the lens sits below it. */
+/** The top 60px hold the lead's latest reply; the neural sphere sits below it. */
 const REPLY_SPACE = 60
-const CENTER = { x: 130, y: 112 + REPLY_SPACE }
+const CENTER = { x: 130, y: 108 + REPLY_SPACE }
 /** A reply stays readable for 10 minutes, then fades out so the orb does not show stale news. */
 const REPLY_MAX_AGE = 10 * 60_000
 export const ORB_REPLY_MAX_AGE = REPLY_MAX_AGE
@@ -71,84 +79,15 @@ export function stepOrbReplyFade(
     nextDelayMs: !expired && hasTimestamp ? Math.max(50, ORB_REPLY_MAX_AGE - replyAgeMs + 50) : null,
   }
 }
-const HIT_RADIUS = 104
-const TAU = Math.PI * 2
 
-const DOT_COLOR: Record<TeamAgentStatus, string> = {
-  running: '#eebd76', thinking: '#eebd76', background: '#eebd76',
-  waiting_approval: '#ffb45e', waiting_input: '#ffb45e',
-  done: '#b8d48a', failed: '#f2ab95', cancelled: '#817b6d', idle: '#96907f',
-}
+const CAPTION_TOP = 113
+const CAPTION_HEIGHT = 36
+const CAPTION_WIDTH = 206
 
-const SAT_ORBIT = 93
-const SAT_RADIUS = 6
-const PORTRAIT_X = -29
-const PORTRAIT_Y = 8
-const PORTRAIT_RADIUS = 71
-const CAPTION_X = 52
-const CAPTION_WIDTH = 71
-
-/** Compact, stable worker markers leave the lead and caption in the foreground. */
-export function satellitePositions(count: number): Array<{ x: number; y: number }> {
-  const span = Math.min(2.6, Math.max(0, count - 1) * 0.37)
-  return Array.from({ length: count }, (_, index) => {
-    const angle = -Math.PI / 2 - span / 2 + (count > 1 ? (index / (count - 1)) * span : 0)
-    return { x: Math.cos(angle) * SAT_ORBIT, y: Math.sin(angle) * SAT_ORBIT }
-  })
-}
-
-function drawSatellites(ctx: CanvasRenderingContext2D, summary: OrbSummary) {
-  const positions = satellitePositions(summary.dots.length)
-  ctx.save()
-  ctx.lineWidth = 1.5
-  summary.dots.forEach((dot, index) => {
-    const { x, y } = positions[index]
-    ctx.fillStyle = '#272920'
-    ctx.strokeStyle = DOT_COLOR[dot.status]
-    ctx.beginPath(); ctx.arc(x, y, SAT_RADIUS, 0, TAU); ctx.fill(); ctx.stroke()
-    ctx.fillStyle = ctx.strokeStyle
-    ctx.beginPath(); ctx.arc(x, y, 2.3, 0, TAU); ctx.fill()
-  })
-  if (summary.overflow > 0) {
-    ctx.fillStyle = '#f3e8d2'
-    ctx.font = '600 10px Segoe UI, system-ui, sans-serif'
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
-    ctx.fillText(`+${summary.overflow}`, SAT_ORBIT * 0.97, -48)
-  }
-  ctx.restore()
-}
-
-function ringColors(summary: OrbSummary, lead: TeamAgentRow) {
-  if (summary.alert === 'waiting') return [DOT_COLOR.waiting_approval, '#ffdc91']
-  if (summary.alert === 'failed' || lead.status === 'failed') return [DOT_COLOR.failed, '#f6aa40']
-  if (lead.status === 'done') return [DOT_COLOR.done, '#ffa632']
-  if (summary.busy) return ['#ffa632', '#ffd180']
-  return ['#8b946d', '#d6a355']
-}
-
-function drawLead(ctx: CanvasRenderingContext2D, lead: TeamAgentRow, appearance: OfficeAppearance | undefined, atlas: CanvasImageSource | null, colors: string[]) {
-  ctx.save()
-  ctx.translate(PORTRAIT_X, PORTRAIT_Y)
-  ctx.fillStyle = '#25271f'
-  ctx.shadowColor = '#17120e91'; ctx.shadowBlur = 8; ctx.shadowOffsetY = 3
-  ctx.beginPath(); ctx.arc(0, 0, PORTRAIT_RADIUS, 0, TAU); ctx.fill()
-  ctx.shadowBlur = 0; ctx.shadowOffsetY = 0
-  ctx.lineWidth = 10
-  ctx.strokeStyle = colors[0]
-  ctx.beginPath(); ctx.arc(0, 0, PORTRAIT_RADIUS - 5, 0, TAU); ctx.stroke()
-  ctx.strokeStyle = colors[1]
-  ctx.beginPath(); ctx.arc(0, 0, PORTRAIT_RADIUS - 5, Math.PI * .76, Math.PI * 1.27); ctx.stroke()
-  ctx.beginPath(); ctx.arc(0, 0, 53, 0, TAU); ctx.clip()
-  ctx.fillStyle = '#473528'; ctx.fillRect(-53, -53, 106, 106)
-  if (appearance) {
-    ctx.scale(2.17, 2.17)
-    drawOfficeAvatar(ctx, appearance, 0, 48, 0, { face: 1, portrait: true }, atlas)
-  } else {
-    ctx.fillStyle = '#f3e8d2'; ctx.font = '700 35px Segoe UI, system-ui, sans-serif'
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
-    ctx.fillText(Array.from(lead.name.trim())[0] ?? '•', 0, 2)
-  }
-  ctx.restore()
+function orbAccent(overview: OrbOverview): string {
+  if (overview.alert === 'waiting') return NEURAL_PALETTE.ask
+  if (overview.alert === 'failed') return NEURAL_PALETTE.fail
+  return overview.busy ? NEURAL_PALETTE.run : NEURAL_PALETTE.settle
 }
 
 function fitText(ctx: CanvasRenderingContext2D, text: string, width: number) {
@@ -158,37 +97,34 @@ function fitText(ctx: CanvasRenderingContext2D, text: string, width: number) {
   return `${characters.join('')}…`
 }
 
-function contextRemaining(context: TeamAgentRow['context']) {
+function contextRemaining(context: { used: number; max: number } | null | undefined) {
   if (!context || !Number.isFinite(context.used) || !Number.isFinite(context.max) || context.max <= 0) return null
   return Math.round(Math.max(0, Math.min(1, 1 - context.used / context.max)) * 100)
 }
 
-function drawCaption(ctx: CanvasRenderingContext2D, summary: OrbSummary, lead: TeamAgentRow, color: string) {
-  const status = summary.alert === 'waiting' ? 'Needs you' : summary.alert === 'failed' ? 'Failed'
-    : STATUS_LABEL[lead.status]
-  const working = summary.dots.filter(dot => dot.working).length
-  const context = contextRemaining(lead.context)
-  const detail = working ? `${working} working` : context === null ? null : `Ctx ${context}% left`
-  const height = detail ? 64 : 50
+function drawCaption(ctx: CanvasRenderingContext2D, overview: OrbOverview, color: string, workerCount: number) {
+  const multi = overview.totalTeams > 1
+  const heading = multi ? `${overview.totalTeams} teams · ${workerCount} sub-agents` : overview.primary?.title || 'Team'
+  const detail = overview.alert === 'waiting' ? `${overview.totalNeedsYou} need you`
+    : overview.alert === 'failed' ? `${overview.totalFailed} with failures`
+    : overview.line.replace(/^›\s*/, '')
 
   ctx.save()
-  ctx.fillStyle = '#25271f'
-  ctx.strokeStyle = '#554b37'
+  ctx.fillStyle = 'rgba(12, 14, 13, 0.86)'
+  ctx.strokeStyle = rgba(color, 0.48)
   ctx.lineWidth = 1
-  ctx.beginPath(); ctx.roundRect(CAPTION_X - 6, PORTRAIT_Y - height / 2, CAPTION_WIDTH + 12, height, 8); ctx.fill(); ctx.stroke()
-  ctx.textAlign = 'left'; ctx.textBaseline = 'middle'
-  ctx.font = '700 16px Segoe UI, system-ui, sans-serif'
-  ctx.fillStyle = '#f3e8d2'
-  const top = PORTRAIT_Y - height / 2
-  ctx.fillText(fitText(ctx, lead.name, CAPTION_WIDTH), CAPTION_X, top + 15)
+  ctx.beginPath()
+  ctx.roundRect(-CAPTION_WIDTH / 2, CAPTION_TOP, CAPTION_WIDTH, CAPTION_HEIGHT, 9)
+  ctx.fill()
+  ctx.stroke()
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.font = '700 12px Segoe UI, system-ui, sans-serif'
+  ctx.fillStyle = NEURAL_PALETTE.ivory
+  ctx.fillText(fitText(ctx, heading, CAPTION_WIDTH - 14), 0, CAPTION_TOP + 11)
+  ctx.font = '11px Segoe UI, system-ui, sans-serif'
   ctx.fillStyle = color
-  ctx.beginPath(); ctx.arc(CAPTION_X + 3, top + 33, 3, 0, TAU); ctx.fill()
-  ctx.font = '12px Segoe UI, system-ui, sans-serif'; ctx.fillStyle = '#f3e8d2'
-  ctx.fillText(fitText(ctx, status, CAPTION_WIDTH - 12), CAPTION_X + 11, top + 33)
-  if (detail) {
-    ctx.fillStyle = '#c7b99f'; ctx.font = '10px Segoe UI, system-ui, sans-serif'
-    ctx.fillText(fitText(ctx, detail, CAPTION_WIDTH), CAPTION_X, top + 49)
-  }
+  ctx.fillText(fitText(ctx, detail, CAPTION_WIDTH - 14), 0, CAPTION_TOP + 25)
   ctx.restore()
 }
 
@@ -213,7 +149,7 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, width: number, li
   return out
 }
 
-/** The lead's latest reply, faint above the lens; `alpha` rises on hover. */
+/** The lead's latest reply, faint above the sphere; `alpha` rises on hover. */
 function drawReply(ctx: CanvasRenderingContext2D, reply: TeamReply, alpha: number) {
   if (alpha <= 0.01) return
   ctx.save()
@@ -221,7 +157,7 @@ function drawReply(ctx: CanvasRenderingContext2D, reply: TeamReply, alpha: numbe
   const lines = wrapText(ctx, reply.text, 228, 3)
   const height = lines.length * 14 + 12, top = -CENTER.y + Math.max(2, REPLY_SPACE + 4 - height), width = 244
   ctx.globalAlpha = alpha
-  ctx.fillStyle = 'rgba(34, 37, 30, 0.94)'
+  ctx.fillStyle = 'rgba(20, 23, 20, 0.94)'
   ctx.beginPath(); ctx.roundRect(-width / 2, top, width, height, 9); ctx.fill()
   ctx.strokeStyle = 'rgba(238, 189, 118, 0.38)'; ctx.lineWidth = 1; ctx.stroke()
   ctx.fillStyle = '#f3e8d2'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'
@@ -234,7 +170,7 @@ function drawHealthTag(ctx: CanvasRenderingContext2D, health: 'stale' | 'offline
   ctx.save()
   ctx.font = '700 9px "Cascadia Mono", Consolas, monospace'
   const width = ctx.measureText(text).width + 14
-  ctx.fillStyle = 'rgba(30, 10, 14, 0.9)'; ctx.strokeStyle = health === 'offline' ? DOT_COLOR.failed : DOT_COLOR.waiting_approval
+  ctx.fillStyle = 'rgba(30, 10, 14, 0.9)'; ctx.strokeStyle = health === 'offline' ? NEURAL_PALETTE.fail : NEURAL_PALETTE.ask
   ctx.beginPath(); ctx.roundRect(-width / 2, -CENTER.y + 4, width, 16, 8); ctx.fill(); ctx.stroke()
   ctx.fillStyle = ctx.strokeStyle; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
   ctx.fillText(text, 0, -CENTER.y + 12.5)
@@ -248,36 +184,73 @@ export function OrbView() {
   const [expanded, setExpanded] = useState(false)
   const expandedRef = useRef(false)
   const baseTitle = useRef('Agent Flow')
-  // A satellite's name stays shown while hovered, even when team data refreshes.
   const hoverTitle = useRef<string | null>(null)
-  // The desktop keeps the orb fixed on screen and says where it sits inside the expanded window.
   const [layout, setLayout] = useState<OrbLayout | null>(null)
   const interactiveRef = useRef(false)
-  // Orb size from the desktop's Size menu (1 = the original 260×270).
   const [scale, setScale] = useState(1)
   const scaleRef = useRef(1)
   useEffect(() => window.agentFlowOrb?.onLayout?.(next => {
-    // Collapsing returns the window to click-through; the next hover over the orb must ask for input again.
     if (!next.expanded) interactiveRef.current = false
     if (typeof next.scale === 'number' && next.scale > 0) { scaleRef.current = next.scale; setScale(next.scale) }
     setLayout(next)
   }), [])
-  // A team the user just prompted from the orb takes over until they lock another one.
-  const snapshot = pickOrbTeam(feed.snapshots, feed.locked ?? focusTeam)
-  const summary = useMemo(() => snapshot ? orbSummary(snapshot) : null, [snapshot])
-  const teams=useMemo(()=>Object.values(feed.snapshots),[feed.snapshots])
-  const slots=useOfficeIdentities(teams)
-  const atlas=useOfficeAvatarArt()
+
+  const preferredId = feed.locked ?? focusTeam
+  const overview = useMemo(() => orbOverview(feed.snapshots, preferredId), [feed.snapshots, preferredId])
+  const scene = useMemo(() => {
+    const graph = buildOrbGraph(feed.snapshots)
+    return graph ? layoutOrbConstellation(graph.agents, graph.crossLinks) : null
+  }, [feed.snapshots])
+  const snapshot = overview.primary
+  const teams = useMemo(() => Object.values(feed.snapshots), [feed.snapshots])
   const leadAgent = snapshot?.agents.find(agent => agent.role === 'lead')
-  const slot = snapshot && leadAgent ? slots.get(officeKey(snapshot.sessionId, leadAgent.id)) : undefined
-  const appearance = useMemo(() => typeof slot === 'number' ? officeAppearance(slot) : undefined, [slot])
   const reply = snapshot ? feed.replies[snapshot.sessionId] ?? null : null
-  const latest = useRef({ summary, leadAgent, health: feed.health, reply, appearance, atlas })
-  latest.current = { summary, leadAgent, health: feed.health, reply, appearance, atlas }
-  // Reply opacity eases toward faint, or strong while hovered.
+  const latest = useRef({ overview, scene, health: feed.health, reply })
+  latest.current = { overview, scene, health: feed.health, reply }
   const replyHover = useRef(false)
+  const hoverNodeRef = useRef<string | null>(null)
+  const tiltRef = useRef({ x: 0, y: 0, targetX: 0, targetY: 0 })
+  const prevLeadStateRef = useRef<Map<string, TeamAgentStatus> | null>(null)
+  const leadBurstsRef = useRef<Array<{ leadId: string; kind: LeadTransition['kind']; startedAt: number; color: string; accent: string; seed: number }>>([])
   const scheduleRenderRef = useRef<(() => void) | null>(null)
   const attentionTracker = useRef(createAttentionTracker())
+
+  useEffect(() => {
+    const nextStates = new Map<string, TeamAgentStatus>()
+    const now = performance.now()
+    const reduce = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    for (const snap of teams) {
+      const lead = snap.agents.find(a => a.role === 'lead') ?? snap.agents.find(a => !a.parentId) ?? snap.agents[0]
+      if (!lead) continue
+      const scopedLeadId = `${snap.sessionId}\0${lead.id}`
+      nextStates.set(scopedLeadId, lead.status)
+      if (!prevLeadStateRef.current || reduce) continue
+      const prevStatus = prevLeadStateRef.current.get(scopedLeadId)
+      if (!prevStatus || prevStatus === lead.status) continue
+      const brandCol = BRAND_META[resolveBrand(lead.runtime, lead.model)].primary
+      const pushBurst = (kind: LeadTransition['kind'], color: string, accent: string) => {
+        if (leadBurstsRef.current.length >= 6) leadBurstsRef.current.shift()
+        leadBurstsRef.current.push({
+          leadId: scopedLeadId,
+          kind,
+          startedAt: now,
+          color,
+          accent,
+          seed: hash01(`${scopedLeadId}:${kind}:${Math.floor(now)}`),
+        })
+      }
+      if (!isWorking(prevStatus) && isWorking(lead.status)) {
+        const stCol = statusColor(lead.status)
+        pushBurst('ignite', brandCol, stCol)
+      } else if (isWorking(prevStatus) && !isWorking(lead.status) && lead.status !== 'failed') {
+        pushBurst('complete', NEURAL_PALETTE.call, brandCol)
+      } else if (prevStatus !== 'failed' && lead.status === 'failed') {
+        pushBurst('fail', NEURAL_PALETTE.fail, NEURAL_PALETTE.ask)
+      }
+    }
+    if (teams.length || prevLeadStateRef.current) prevLeadStateRef.current = nextStates
+    if (leadBurstsRef.current.length) scheduleRenderRef.current?.()
+  }, [teams])
 
   useEffect(() => {
     const alerts = collectAttentionAlerts(attentionTracker.current, teams, feed.health === 'ok', Date.now())
@@ -286,9 +259,14 @@ export function OrbView() {
     if (notice && canNotifyDesktop()) void notifyDesktop(notice)
   }, [teams, feed.health])
 
-  // Transparent page: only the orb is visible on the desktop.
   useEffect(() => {
-    for (const element of [document.documentElement, document.body]) { element.style.background = 'transparent'; element.style.overflow = 'hidden' }
+    const previous = [document.documentElement, document.body].map(({ style }) => {
+      const { background, overflow } = style
+      style.background = 'transparent'
+      style.overflow = 'hidden'
+      return () => { style.background = background; style.overflow = overflow }
+    })
+    return () => previous.forEach(restore => restore())
   }, [])
 
   useEffect(() => {
@@ -297,51 +275,108 @@ export function OrbView() {
     const context = element.getContext('2d')
     if (!context) return
     const ctx: CanvasRenderingContext2D = context
+
     let dpr = 0, timer = 0, stopped = false, replyAlpha = 0, replyKey = ''
     let dprMedia: MediaQueryList | null = null
+    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+    const startMs = performance.now()
+
     function render() {
       if (stopped) return
       window.clearTimeout(timer)
       timer = 0
-      const { summary: current, leadAgent: lead, health, reply: answer, appearance: portrait, atlas: art } = latest.current
-      // Follow monitor changes so the orb stays sharp on a different DPI.
-      const ratio = window.devicePixelRatio || 1
-      const zoom = scaleRef.current
-      if (ratio * zoom !== dpr) { dpr = ratio * zoom; element!.width = Math.round(ORB_SIZE.width * dpr); element!.height = Math.round(ORB_SIZE.height * dpr) }
+      const { overview: current, scene: graph, health, reply: answer } = latest.current
+      const ratio = Math.min(2, (window.devicePixelRatio || 1) * scaleRef.current)
+      if (ratio !== dpr) {
+        dpr = ratio
+        element!.width = Math.round(ORB_SIZE.width * dpr)
+        element!.height = Math.round(ORB_SIZE.height * dpr)
+      }
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = 1
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       ctx.clearRect(0, 0, ORB_SIZE.width, ORB_SIZE.height)
       ctx.translate(CENTER.x, CENTER.y)
-      let nextDelayMs: number | null = null
-      if (!current || !lead) {
+
+      let animDelayMs: number | null = null
+      let replyDelayMs: number | null = null
+      if (!current.primary || !graph) {
         replyKey = ''; replyAlpha = 0
         const text = health === 'offline' ? 'Agent Flow offline' : 'No T3 team'
-        ctx.fillStyle = '#25271f'
-        ctx.strokeStyle = '#736149'
+        ctx.fillStyle = '#151815'
+        ctx.strokeStyle = '#554b37'
         ctx.lineWidth = 1.5
         ctx.beginPath(); ctx.roundRect(-81, -22, 162, 44, 10); ctx.fill(); ctx.stroke()
         ctx.fillStyle = '#e6d8bd'; ctx.font = '600 13px Segoe UI, system-ui, sans-serif'
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, 0, 0)
       } else {
-        ctx.globalAlpha = health === 'ok' ? 1 : .55
-        const colors = ringColors(current, lead)
-        drawLead(ctx, lead, portrait, art, colors)
-        drawSatellites(ctx, current)
-        drawCaption(ctx, current, lead, colors[0])
-        // A new reply fades in; it rests faint, brightens under the pointer, and fades out once it is old.
+        const animate = health === 'ok' && !document.hidden && !reducedMotion?.matches
+        const color = orbAccent(current)
+        if (!animate) {
+          tiltRef.current.x = 0
+          tiltRef.current.y = 0
+        } else {
+          tiltRef.current.x += (tiltRef.current.targetX - tiltRef.current.x) * 0.22
+          tiltRef.current.y += (tiltRef.current.targetY - tiltRef.current.y) * 0.22
+        }
+        ctx.globalAlpha = health === 'ok' ? 1 : 0.55
+        const nowMs = performance.now()
+        const activeBursts: OrbLeadBurst[] = []
+        if (animate && leadBurstsRef.current.length) {
+          for (let i = leadBurstsRef.current.length - 1; i >= 0; i--) {
+            const b = leadBurstsRef.current[i]
+            const durSec =
+              b.kind === 'complete'
+                ? LEAD_COMPLETE_DURATION_SEC
+                : b.kind === 'fail'
+                ? LEAD_FAIL_DURATION_SEC
+                : LEAD_IGNITE_DURATION_SEC
+            const p = (nowMs - b.startedAt) / (durSec * 1000)
+            if (p >= 1) {
+              leadBurstsRef.current.splice(i, 1)
+            } else {
+              activeBursts.push({
+                leadId: b.leadId,
+                effect: { kind: b.kind, p, color: b.color, accent: b.accent, seed: b.seed },
+              })
+            }
+          }
+        } else if (!animate) {
+          leadBurstsRef.current = []
+        }
+        drawOrbConstellation(
+          ctx,
+          graph,
+          animate ? (nowMs - startMs) / 1000 : null,
+          hoverNodeRef.current,
+          dpr,
+          tiltRef.current.x,
+          tiltRef.current.y,
+          activeBursts,
+        )
+        drawCaption(ctx, current, color, graph.links.length)
+
         if (answer) {
           if (answer.text !== replyKey) { replyKey = answer.text; replyAlpha = 0 }
           const age = answer.at ? Date.now() - answer.at : 0
           const step = stepOrbReplyFade(replyAlpha, true, age, replyHover.current, health, Boolean(answer.at))
           replyAlpha = step.alpha
-          nextDelayMs = step.nextDelayMs
+          replyDelayMs = step.nextDelayMs
           drawReply(ctx, answer, replyAlpha)
         } else {
           replyKey = ''; replyAlpha = 0
         }
         ctx.globalAlpha = 1
         if (health !== 'ok') drawHealthTag(ctx, health)
+        if (animate) {
+          const dense = graph.points.length > 250
+          animDelayMs = graph.hasWorking || activeBursts.length > 0 ? (dense ? 45 : 33) : (dense ? 90 : 66)
+        }
       }
-      if (nextDelayMs !== null) timer = window.setTimeout(render, nextDelayMs)
+      const nextDelayMs = animDelayMs !== null && replyDelayMs !== null
+        ? Math.min(animDelayMs, replyDelayMs)
+        : (animDelayMs ?? replyDelayMs)
+      if (nextDelayMs !== null && !document.hidden) timer = window.setTimeout(render, nextDelayMs)
     }
     const scheduleRender = () => render()
     const onDprChange = () => {
@@ -357,25 +392,26 @@ export function OrbView() {
     }
     scheduleRenderRef.current = scheduleRender
     observeDpr()
+    reducedMotion?.addEventListener?.('change', scheduleRender)
     window.addEventListener('resize', scheduleRender)
+    document.addEventListener('visibilitychange', scheduleRender)
     render()
     return () => {
       stopped = true
       scheduleRenderRef.current = null
       window.clearTimeout(timer)
       window.removeEventListener('resize', scheduleRender)
+      document.removeEventListener('visibilitychange', scheduleRender)
       dprMedia?.removeEventListener?.('change', onDprChange)
+      reducedMotion?.removeEventListener?.('change', scheduleRender)
     }
   }, [])
-  useEffect(() => { scheduleRenderRef.current?.() }, [summary, leadAgent, feed.health, reply, appearance, atlas, scale])
+  useEffect(() => { scheduleRenderRef.current?.() }, [overview, scene, feed.health, reply, scale])
 
-  // Desktop behaviour: click-through outside the orb, drag to move, click for the prompt panel,
-  // double-click to open the full view, right-click for the menu.
   useEffect(() => {
     const desktop = window.agentFlowOrb
     if (!desktop) return
     const api: OrbDesktop = desktop
-    // The hover cache lives in a ref so a collapse (which forces native click-through) can reset it.
     let clickTimer = 0
     let drag: { x: number; y: number; left: number; top: number; moved: boolean } | null = null
     const over = (event: MouseEvent) => {
@@ -383,12 +419,12 @@ export function OrbView() {
       if (!rect) return false
       const x = (event.clientX - rect.left) / scaleRef.current, y = (event.clientY - rect.top) / scaleRef.current
       const dx = x - CENTER.x, dy = y - CENTER.y
-      const onLabel = dx >= CAPTION_X - 6 && dx <= CAPTION_X + CAPTION_WIDTH + 6 && Math.abs(dy - PORTRAIT_Y) <= 32
+      const onLabel = Math.abs(dx) <= CAPTION_WIDTH / 2 && dy >= CAPTION_TOP && dy <= CAPTION_TOP + CAPTION_HEIGHT
       const onReply = Boolean(latest.current.reply) && y < REPLY_SPACE + 4 && Math.abs(dx) < 124
       const wasHovered = replyHover.current
       replyHover.current = onReply
       if (onReply !== wasHovered) scheduleRenderRef.current?.()
-      return Math.hypot(dx, dy) <= HIT_RADIUS || onLabel || onReply
+      return Math.hypot(dx, dy) <= ORB_RADIUS || onLabel || onReply
     }
     const move = (event: PointerEvent) => {
       if (drag) {
@@ -397,16 +433,31 @@ export function OrbView() {
         if (drag.moved) api.moveTo({ x: drag.left + dx, y: drag.top + dy })
         return
       }
-      // Name and status of the worker under the pointer.
-      const rect = canvas.current?.getBoundingClientRect(), current = latest.current.summary
-      if (rect && canvas.current && current) {
-        const px = (event.clientX - rect.left) / scaleRef.current - CENTER.x, py = (event.clientY - rect.top) / scaleRef.current - CENTER.y
-        const index = satellitePositions(current.dots.length).findIndex(point => Math.hypot(point.x - px, point.y - py) <= SAT_RADIUS + 5)
-        const dot = current.dots[index]
-        hoverTitle.current = dot ? `${dot.name}\n${STATUS_LABEL[dot.status]}` : null
+      const rect = canvas.current?.getBoundingClientRect()
+      const graph = latest.current.scene
+      if (rect && canvas.current && graph) {
+        const px = (event.clientX - rect.left) / scaleRef.current - CENTER.x
+        const py = (event.clientY - rect.top) / scaleRef.current - CENTER.y
+        const inSphere = Math.hypot(px, py) <= ORB_RADIUS
+        if (inSphere) {
+          tiltRef.current.targetY = Math.max(-0.24, Math.min(0.24, (px / ORB_RADIUS) * 0.24))
+          tiltRef.current.targetX = Math.max(-0.24, Math.min(0.24, (-py / ORB_RADIUS) * 0.24))
+        } else {
+          tiltRef.current.targetX = 0
+          tiltRef.current.targetY = 0
+        }
+        const agent = inSphere ? hitOrbConstellation(graph, px, py) : null
+        const nextHover = agent?.id ?? null
+        if (nextHover !== hoverNodeRef.current) {
+          hoverNodeRef.current = nextHover
+          scheduleRenderRef.current?.()
+        }
+        const parent = agent?.parentId ? graph.byId.get(agent.parentId)?.agent.name : null
+        hoverTitle.current = agent
+          ? `${agent.name} · ${agent.role === 'lead' ? 'Lead' : 'Sub-agent'}\n${agent.teamTitle}${parent ? ` · Parent: ${parent}` : ''}\n${statusText(agent)}`
+          : null
         canvas.current.title = hoverTitle.current ?? baseTitle.current
       }
-      // While the panel is open the whole window takes input; only the collapsed orb is click-through.
       if (expandedRef.current) return
       const hit = over(event)
       if (hit !== interactiveRef.current) { interactiveRef.current = hit; api.setInteractive(hit) }
@@ -421,11 +472,18 @@ export function OrbView() {
       drag = null
       if (!current) return
       if (current.moved) { api.moveTo({ x: current.left + event.screenX - current.x, y: current.top + event.screenY - current.y, done: true }); return }
-      // A single click toggles the prompt panel; wait briefly so a double-click can open the full view instead.
       window.clearTimeout(clickTimer)
       clickTimer = window.setTimeout(() => setExpanded(value => !value), 260)
     }
     const leave = () => {
+      tiltRef.current.targetX = 0
+      tiltRef.current.targetY = 0
+      if (hoverNodeRef.current !== null) {
+        hoverNodeRef.current = null
+        hoverTitle.current = null
+        if (canvas.current) canvas.current.title = baseTitle.current
+        scheduleRenderRef.current?.()
+      }
       if (replyHover.current) {
         replyHover.current = false
         scheduleRenderRef.current?.()
@@ -463,17 +521,18 @@ export function OrbView() {
     .map(team => ({ id: team.sessionId, label: team.title })), [feed.snapshots])
 
   const models = useMemo(() => modelChoices(Object.values(feed.snapshots)), [feed.snapshots])
-  // The caption stays short; the lead's model and context live in the tooltip.
   const remaining = contextRemaining(leadAgent?.context ?? null)
   const leadDetail = leadAgent ? [leadAgent.runtime && leadAgent.model ? `${leadAgent.runtime}::${leadAgent.model}` : leadAgent.model,
     remaining === null ? null : `ctx ${remaining}% left`].filter(Boolean).join(' · ') : ''
-  const title = snapshot ? `${snapshot.title}${leadDetail ? `\n${leadDetail}` : ''}\nClick to prompt · double-click to open Agent Flow · right-click for options` : 'Agent Flow'
+  const title = snapshot
+    ? overview.totalTeams > 1
+      ? `${overview.totalTeams} teams · ${overview.line.replace(/^›\s*/, '')}\nClick to prompt · double-click to open Agent Flow · right-click for options`
+      : `${snapshot.title}${leadDetail ? `\n${leadDetail}` : ''}\nClick to prompt · double-click to open Agent Flow · right-click for options`
+    : 'Agent Flow'
   baseTitle.current = title
   useEffect(() => { if (canvas.current && !hoverTitle.current) canvas.current.title = title }, [title])
   const open = expanded && canSendPrompts()
-  // Without a layout (collapsed, or outside the desktop app) the orb sits at the top-left and the panel flows below.
   const place = open && layout?.expanded ? layout : null
-  // Centre the panel under the orb but keep it inside the window when the orb sits at a screen edge.
   const panelWidth = Math.min(360, window.innerWidth - 8)
   const panelLeft = place ? Math.max(4, Math.min(place.left + (ORB_SIZE.width * scale) / 2 - panelWidth / 2, window.innerWidth - panelWidth - 4)) : 0
   const panelStyle: React.CSSProperties = place
@@ -483,7 +542,7 @@ export function OrbView() {
     : { width: panelWidth, marginTop: -6 }
   return (
     <div style={{ position: 'relative', width: '100%', height: '100vh', background: 'transparent' }}>
-      <canvas ref={canvas} aria-label={summary ? `${snapshot!.title}: ${summary.line}` : 'No T3 team'}
+      <canvas ref={canvas} aria-label={overview.primary ? `${overview.totalTeams > 1 ? `${overview.totalTeams} teams` : overview.primary.title}: ${overview.line}` : 'No T3 team'}
         style={{ position: place ? 'absolute' : 'relative', left: place?.left ?? 0, top: place?.top ?? 0,
           width: ORB_SIZE.width * scale, height: ORB_SIZE.height * scale, display: 'block', cursor: 'grab', background: 'transparent' }} />
       {open && (

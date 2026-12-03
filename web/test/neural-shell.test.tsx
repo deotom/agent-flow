@@ -21,6 +21,7 @@ import {
   hitOverviewSession,
   layoutNeuralScene,
   liveCosmosBridges,
+  liveCosmosCrossTethers,
   neuralMotionInterval,
   paintLiveCosmosBackdrop,
   paintNeuralBackdrop,
@@ -31,6 +32,7 @@ import {
   sameRealProject,
   stepLiveCosmos,
   stepNeuralSimulation,
+  updateNeuralOrbits,
   type NeuralBrand,
   type NeuralRenderState,
 } from '../components/agent-visualizer/canvas/neural-shell-engine'
@@ -803,6 +805,248 @@ describe('NeuralShellGraph SSR & CSS guards', () => {
     )
     assert.match(leadOnlyHtml, /Live · 1 Working/)
     assert.match(leadOnlyHtml, /lead working/)
+
+    const focusBoardHtml = renderToStaticMarkup(
+      <NeuralShellGraph
+        sessions={sessions}
+        selectedSessionId="t3:s1"
+        onSelectSession={() => {}}
+        teamSnapshots={{ 't3:s1': waitSnap, 't3:s2': idleSnap }}
+        live
+        visible
+        animationMode="full"
+        selectedAgentId={null}
+        onSelect={() => {}}
+        preferredLiveMode="focus"
+        onOpenInBoard={() => {}}
+      />,
+    )
+    assert.match(focusBoardHtml, /class="af-ns-board-btn"[^>]*>Board ↗<\/button>/)
+    assert.match(focusBoardHtml, /aria-pressed="true"[^>]*>Focus<\/button>/)
+    assert.match(focusBoardHtml, /aria-pressed="false"[^>]*>Live<\/button>/)
+  })
+
+  it('assigns varied 3D orbital planes & mixed directions, prefers foreground nodes on hit, and renders cross-session relays', () => {
+    withMockDocument(offscreens => {
+      const liveRec: CanvasRecorder = { gradients: 0, maxShadowBlur: 0, texts: [], draws: 0 }
+      const liveCtx = createMockCanvasContext(liveRec)
+
+      const multiWorkerSnap = makeTeam(
+        [
+          makeLead(),
+          makeAgent('w1', { status: 'running' }),
+          makeAgent('w2', { status: 'running' }),
+          makeAgent('w3', { status: 'thinking' }),
+          makeAgent('w4', { status: 'running' }),
+        ],
+        [makeTask('w1', { status: 'working', delivery: 'none' }), makeTask('w2', { status: 'working', delivery: 'none' })],
+      )
+      const st = layoutNeuralScene(buildNeuralModel(multiWorkerSnap), { width: 800, height: 600 })
+      const workers = st.model.live.filter(n => n.kind !== 'lead')
+      assert.equal(new Set(workers.map(w => w.orbitDir)).size, 2, 'must mix CW and CCW orbital directions')
+      assert.ok(workers.every(w => Math.abs(w.orbitIncX) >= 0.9), 'must assign steep 3D inclinations')
+      assert.ok(new Set(workers.map(w => Math.round(w.orbitIncX * 100))).size >= 2, 'must assign distinct 3D inclinations')
+
+      st.orbitPhase = 1.1
+      updateNeuralOrbits(st, 4.0, true)
+      assert.ok(workers.some(w => Math.abs(w.orbitZ) > 0.2), '3D orbits must produce strong nonzero depth z')
+      const basePos = workers.map(w => [w.x, w.y])
+      const scales = new Set<number>()
+      for (const ph of [0.3, 1.1, 2.2, 3.4]) {
+        st.orbitPhase = ph
+        updateNeuralOrbits(st, 4.0, true)
+        workers.forEach(w => scales.add(Math.round(w.orbitScale * 100) / 100))
+      }
+      assert.ok(Math.max(...scales) - Math.min(...scales) >= 0.25, '3D depth must modulate orbitScale by >= 0.25')
+
+      // Interactive pointer / drag 3D camera tilt must visibly shift projected 3D node positions
+      st.orbitPhase = 1.1
+      st.viewTiltX = 0.24
+      st.viewTiltY = -0.26
+      updateNeuralOrbits(st, 4.0, true)
+      assert.ok(workers.some((w, i) => Math.hypot(w.x - basePos[i][0], w.y - basePos[i][1]) > 1.5))
+      st.viewTiltX = 0
+      st.viewTiltY = 0
+
+      // When a front worker and back worker overlap on screen, hitNeuralNode must pick the foreground node.
+      const backNode = workers.find(w => w.orbitZ < 0) ?? workers[0]
+      const frontNode = workers.find(w => w.id !== backNode.id) ?? workers[1]
+      backNode.x = 300; backNode.y = 300; backNode.orbitZ = -0.7; backNode.orbitScale = 0.8
+      frontNode.x = 302; frontNode.y = 300; frontNode.orbitZ = 0.75; frontNode.orbitScale = 1.1
+      assert.equal(hitNeuralNode(st, 301, 300, []), frontNode.id)
+
+      // Cross-session relay pulls an idle owner session into Live cosmos and resolves tether directly to borrowed worker.
+      const relayLink = {
+        fromSessionId: 't3:new',
+        fromAgentId: 'new-lead',
+        toSessionId: 't3:owner',
+        toAgentId: 'slice-g',
+        kind: 'send' as const,
+        updatedAt: 99,
+      }
+      const ownerSnap: TeamSnapshot = {
+        ...makeTeam(
+          [
+            makeLead({ id: 'owner-lead', status: 'idle' }),
+            makeAgent('slice-g', { parentId: 'owner-lead', name: 'Slice G', status: 'done' }),
+          ],
+          [makeTask('slice-g', { parentId: 'owner-lead', delivery: 'received' })],
+          't3:owner',
+          'รับช่วงงาน Handoff ในฐานะ Lead',
+        ),
+        project: 'quick-vendor',
+        crossLinks: [relayLink],
+      }
+      const newSnap: TeamSnapshot = {
+        ...makeTeam(
+          [makeLead({ id: 'new-lead', name: 'New Handoff', status: 'thinking' })],
+          [],
+          't3:new',
+          'Continue Lead Handoff Progress',
+        ),
+        project: 'quick-vendor',
+        crossLinks: [relayLink],
+      }
+      const cosmos = buildLiveCosmos(
+        [
+          { id: 't3:owner', label: 'Owner', status: 'completed', startTime: 1, lastActivityTime: 50 },
+          { id: 't3:new', label: 'New', status: 'active', startTime: 2, lastActivityTime: 99 },
+        ],
+        { 't3:owner': ownerSnap, 't3:new': newSnap },
+        { width: 380, height: 800 },
+        new Map(),
+        2.0,
+        true,
+      )
+      assert.equal(cosmos.systems.length, 2, 'idle cross-link owner must join active caller in Live cosmos')
+      const ownerSys = cosmos.systems.find(s => s.sessionId === 't3:owner')!
+      const newSys = cosmos.systems.find(s => s.sessionId === 't3:new')!
+
+      const ownerInitX = ownerSys.state.cx
+      const ownerInitY = ownerSys.state.cy
+      const newInitX = newSys.state.cx
+      const newInitY = newSys.state.cy
+      stepLiveCosmos(cosmos, 1.5, 'full', null, null)
+      assert.equal(ownerSys.state.cx, ownerInitX, 'owner Lead must stay stationary without orbiting another Lead')
+      assert.equal(ownerSys.state.cy, ownerInitY)
+      assert.equal(newSys.state.cx, newInitX)
+      assert.equal(newSys.state.cy, newInitY)
+
+      // Passive historical read from an idle caller into an active session must NOT pull the idle Lead into Live cosmos
+      const passiveRead = {
+        fromSessionId: 't3:idle-reader',
+        fromAgentId: 'idle-lead',
+        toSessionId: 't3:new',
+        toAgentId: 'new-lead',
+        kind: 'read' as const,
+        updatedAt: 50,
+      }
+      const noPassivePull = buildLiveCosmos(
+        [
+          { id: 't3:idle-reader', label: 'IdleReader', status: 'completed', startTime: 1, lastActivityTime: 50 },
+          { id: 't3:new', label: 'New', status: 'active', startTime: 2, lastActivityTime: 99 },
+        ],
+        {
+          't3:idle-reader': {
+            ...makeTeam([makeLead({ id: 'idle-lead', status: 'idle' })], [], 't3:idle-reader', 'Idle Reader'),
+            project: 'quick-vendor',
+            crossLinks: [passiveRead],
+          },
+          't3:new': { ...newSnap, crossLinks: [passiveRead] },
+        },
+        { width: 380, height: 800 },
+        new Map(),
+        2.0,
+        true,
+      )
+      assert.deepEqual(noPassivePull.systems.map(s => s.sessionId), ['t3:new'])
+
+      const tethers = liveCosmosCrossTethers(cosmos)
+      assert.equal(tethers.length, 1)
+      assert.equal(tethers[0].fromNode.id, 'new-lead')
+      assert.equal(tethers[0].toNode.id, 'slice-g')
+
+      const livePills = renderLiveCosmosFrame(liveCtx, cosmos, 2.0, 'full', null, null, 2)
+      const sliceG = tethers[0].toNode
+      const pulledDistToNew = Math.hypot(sliceG.x - newSys.state.cx, sliceG.y - newSys.state.cy)
+      const pulledDistFromOwner = Math.hypot(sliceG.x - ownerSys.state.cx, sliceG.y - ownerSys.state.cy)
+      const hostDist = Math.hypot(ownerSys.state.cx - newSys.state.cx, ownerSys.state.cy - newSys.state.cy)
+      assert.ok(pulledDistToNew < hostDist, 'borrowed worker must be pulled out toward borrowing New Lead')
+      assert.ok(pulledDistFromOwner > ownerSys.state.model.shell.r + 20, 'borrowed worker must be pulled clear outside owner Lead shell')
+      assert.deepEqual(hitLiveCosmos(cosmos, sliceG.x, sliceG.y, livePills), { sessionId: 't3:owner', nodeId: 'slice-g' })
+
+      // Two active sub-agents must occupy separated non-overlapping 3D rings, and 1-worker teams must span wide orbital angles
+      const twoSnap = makeTeam(
+        [
+          makeLead(),
+          makeAgent('w-alpha', { status: 'running' }),
+          makeAgent('w-beta', { status: 'thinking' }),
+        ],
+        [
+          makeTask('w-alpha', { status: 'working', delivery: 'none' }),
+          makeTask('w-beta', { status: 'working', delivery: 'none' }),
+        ],
+        't3:two-sub',
+        'Two Subagents',
+      )
+      const twoScene = layoutNeuralScene(buildNeuralModel(twoSnap), { width: 700, height: 500 })
+      const twoLive = twoScene.model.live.filter(n => n.kind !== 'lead')
+      assert.equal(twoLive.length, 2)
+      assert.ok(Math.abs(twoLive[0].orbitF - twoLive[1].orbitF) >= 0.14, '2 sub-agents must occupy distinct orbital radii')
+      const dIncY = Math.abs(twoLive[0].orbitIncY - twoLive[1].orbitIncY)
+      assert.ok(Math.min(dIncY, Math.PI - dIncY) >= 0.8, '2 sub-agents must separate orbital roll angles modulo PI')
+      assert.ok(Math.abs(Math.abs(twoLive[0].orbitIncX) - Math.abs(twoLive[1].orbitIncX)) >= 0.15, '2 sub-agents must vary 3D tilt angle')
+
+      const soloYaws = Array.from({ length: 6 }, (_, i) => {
+        const snap = makeTeam(
+          [makeLead({ id: `l-${i}` }), makeAgent(`solo-w-${i}`, { parentId: `l-${i}`, status: 'running' })],
+          [makeTask(`solo-w-${i}`, { parentId: `l-${i}`, status: 'working', delivery: 'none' })],
+          `t3:sess-${i}`,
+          `Solo ${i}`,
+        )
+        const s = layoutNeuralScene(buildNeuralModel(snap), { width: 700, height: 500 })
+        return s.model.live.find(n => n.kind !== 'lead')!.orbitIncY
+      })
+      assert.ok(Math.max(...soloYaws) - Math.min(...soloYaws) >= 1.2, 'single sub-agent sessions must vary 3D orbital angles')
+
+      // Lead lifecycle bursts: no trigger on initial load or when animated=false; triggers ignite/complete/fail and expires cleanly
+      const vp = { width: 700, height: 500 }
+      const sIdle = layoutNeuralScene(buildNeuralModel(makeTeam([makeLead({ status: 'idle' })], [], 't3:life', 'Lifecycle')), vp)
+      detectSettledTransitions(null, sIdle, 1.0, false, true)
+      assert.equal(sIdle.leadEffects.length, 0, 'initial load must not replay start/finish burst')
+
+      const sNoAnim = layoutNeuralScene(buildNeuralModel(makeTeam([makeLead({ status: 'running' })], [], 't3:life', 'Lifecycle')), vp, sIdle)
+      detectSettledTransitions(sIdle, sNoAnim, 1.5, false, false)
+      assert.equal(sNoAnim.leadEffects.length, 0, 'disabled animations must not spawn lead effects')
+
+      const sRun = layoutNeuralScene(buildNeuralModel(makeTeam([makeLead({ status: 'running' })], [], 't3:life', 'Lifecycle')), vp, sIdle)
+      detectSettledTransitions(sIdle, sRun, 2.0, true, true)
+      assert.deepEqual(sRun.leadEffects.map(e => e.kind), ['ignite'])
+      renderNeuralFrame(liveCtx, sRun, 2.15, 'full', null, null, 2)
+      for (let i = 0; i < 4; i++) stepNeuralSimulation(sRun, 0.5, 'full', null, null)
+      assert.equal(sRun.leadEffects.length, 0, 'ignite effect must expire smoothly after duration')
+
+      const sDone = layoutNeuralScene(buildNeuralModel(makeTeam([makeLead({ status: 'idle' })], [], 't3:life', 'Lifecycle')), vp, sRun)
+      detectSettledTransitions(sRun, sDone, 4.5, true, true)
+      assert.deepEqual(sDone.leadEffects.map(e => e.kind), ['complete'])
+      renderNeuralFrame(liveCtx, sDone, 4.85, 'full', null, null, 2)
+      stepNeuralSimulation(sDone, 0.9, 'full', null, null)
+      assert.ok(sDone.corePulse > 0.5, 'complete mid-convergence must pulse lead core')
+      renderNeuralFrame(liveCtx, sDone, 5.4, 'full', null, null, 2)
+      for (let i = 0; i < 4; i++) stepNeuralSimulation(sDone, 0.5, 'full', null, null)
+      assert.equal(sDone.leadEffects.length, 0, 'complete effect must expire cleanly')
+
+      const sFail = layoutNeuralScene(buildNeuralModel(makeTeam([makeLead({ status: 'failed' })], [], 't3:life', 'Lifecycle')), vp, sRun)
+      detectSettledTransitions(sRun, sFail, 6.0, true, true)
+      assert.deepEqual(sFail.leadEffects.map(e => e.kind), ['fail'])
+      renderNeuralFrame(liveCtx, sFail, 6.2, 'full', null, null, 2)
+      for (let i = 0; i < 4; i++) stepNeuralSimulation(sFail, 0.5, 'full', null, null)
+      assert.equal(sFail.leadEffects.length, 0, 'fail effect must expire cleanly')
+
+      assert.equal(liveRec.gradients, 0)
+      assert.equal(liveRec.maxShadowBlur, 0)
+      assert.ok(offscreens.length > 0 && offscreens.every(r => r.maxShadowBlur === 0))
+    })
   })
 
   it('keeps CSS free of prefers-reduced-motion media overrides and CSS keyframe loops', () => {

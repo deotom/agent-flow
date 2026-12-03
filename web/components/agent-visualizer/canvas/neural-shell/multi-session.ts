@@ -1,0 +1,1076 @@
+import type { SessionInfo } from '@/lib/bridge-types'
+import type { TeamCrossLink, TeamSnapshot } from '@/lib/team-types'
+import {
+  buildNeuralModel,
+  detectSettledTransitions,
+  layoutNeuralScene,
+  scaleShellGeometry,
+  stepNeuralSimulation,
+  updateNeuralOrbits,
+} from './model'
+import { computeVisibleLabels, drawBrandLeadMark, drawBrandNodeGlyph, drawPinLockReticle, drawPlacedPills, hitNeuralNode, renderNeuralFrame } from './renderer'
+import { blit, fitText, glowS, measure, paintNeuralBackdrop, pinS, rayS, roundRectPath } from './sprites'
+import {
+  BRAND_META,
+  MONO,
+  NEURAL_PALETTE,
+  SANS,
+  STILL_T,
+  TAU,
+  clamp,
+  isAskStatus,
+  mixHex,
+  rgba,
+  statusColor,
+  type LiveCosmosState,
+  type LiveCosmosSystem,
+  type LiveCrossTether,
+  type LiveTarget,
+  type NeuralMotion,
+  type NeuralRenderState,
+  type NeuralViewport,
+  type OverviewSessionEntry,
+  type PlacedPill,
+} from './types'
+
+export function buildOverviewCards(
+  sessions: readonly SessionInfo[],
+  teamSnapshots: Record<string, TeamSnapshot>,
+  viewport: NeuralViewport,
+): OverviewSessionEntry[] {
+  const withTeams = sessions
+    .map(s => ({ session: s, snapshot: teamSnapshots[s.id] }))
+    .filter((entry): entry is { session: SessionInfo; snapshot: TeamSnapshot } => Boolean(entry.snapshot))
+
+  const models = withTeams.map(({ session, snapshot }) => ({
+    session,
+    snapshot,
+    model: buildNeuralModel(snapshot),
+    updatedAt: snapshot.updatedAt ?? session.lastActivityTime ?? 0,
+  }))
+
+  models.sort((a, b) => {
+    const waitDiff = Number(b.model.counts.needsYou > 0) - Number(a.model.counts.needsYou > 0)
+    if (waitDiff !== 0) return waitDiff
+    const activeDiff = Number(b.model.hasMotion) - Number(a.model.hasMotion)
+    if (activeDiff !== 0) return activeDiff
+    return b.updatedAt - a.updatedAt
+  })
+
+  const maxCards = viewport.width < 520 ? 6 : 9
+  const slice = models.slice(0, maxCards)
+  if (!slice.length) return []
+
+  const cols = viewport.width < 520 ? (slice.length <= 2 ? 1 : 2) : slice.length <= 2 ? slice.length : slice.length <= 4 ? 2 : 3
+  const rows = Math.ceil(slice.length / cols)
+  const pad = 12, gap = 10
+  const cellW = Math.max(120, (viewport.width - pad * 2 - gap * (cols - 1)) / cols)
+  const cellH = Math.max(120, (viewport.height - pad * 2 - gap * (rows - 1)) / rows)
+
+  return slice.map((item, idx) => {
+    const col = idx % cols, row = Math.floor(idx / cols)
+    const cellX = pad + col * (cellW + gap)
+    const cellY = pad + row * (cellH + gap)
+    const footerH = 34
+    const innerH = Math.max(70, cellH - footerH)
+    const cx = cellX + cellW / 2
+    const cy = cellY + innerH * 0.5 + 4
+    const maxR = Math.min(cellW * 0.42, innerH * 0.44)
+    const shellR = clamp(maxR * 0.48, 22, 48)
+    const rx = Math.max(shellR + 18, maxR * 0.9)
+    const ry = Math.max(shellR + 18, Math.min(maxR * 0.9, innerH * 0.42))
+    scaleShellGeometry(item.model.shell, shellR)
+
+    return {
+      sessionId: item.session.id,
+      title: item.model.title,
+      project: item.model.project,
+      active: item.session.status === 'active' || item.model.hasMotion,
+      updatedAt: item.updatedAt,
+      model: item.model,
+      cx,
+      cy,
+      cellW,
+      cellH,
+      cellX,
+      cellY,
+      shellR,
+      rx,
+      ry,
+    }
+  })
+}
+
+export function renderOverviewFrame(
+  ctx: CanvasRenderingContext2D,
+  cards: readonly OverviewSessionEntry[],
+  viewport: NeuralViewport,
+  time: number,
+  motion: NeuralMotion,
+  hoveredSessionId: string | null,
+  selectedSessionId: string | null,
+  dpr: number,
+): void {
+  const live = motion !== 'still'
+  const T = live ? time : STILL_T
+
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.globalAlpha = 1
+  ctx.fillStyle = NEURAL_PALETTE.bgMid
+  ctx.fillRect(0, 0, viewport.width, viewport.height)
+
+  for (const card of cards) {
+    const hovered = hoveredSessionId === card.sessionId
+    const selected = selectedSessionId === card.sessionId
+    const hasWait = card.model.counts.needsYou > 0
+    const borderCol = hasWait ? NEURAL_PALETTE.ask : hovered ? NEURAL_PALETTE.lead : selected ? NEURAL_PALETTE.run : '#ebe0c6'
+    const borderAlpha = hasWait ? (hovered ? 0.85 : 0.55) : hovered ? 0.52 : selected ? 0.42 : 0.11
+
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.fillStyle = hovered ? 'rgba(28, 30, 25, 0.88)' : 'rgba(17, 19, 16, 0.82)'
+    roundRectPath(ctx, card.cellX + 0.5, card.cellY + 0.5, card.cellW - 1, card.cellH - 1, 8)
+    ctx.fill()
+    ctx.strokeStyle = rgba(borderCol, borderAlpha)
+    ctx.lineWidth = hovered || hasWait ? 1.2 : 1
+    ctx.stroke()
+
+    const shell = card.model.shell
+    const ryRot = -(live && card.model.hasMotion ? T * 0.08 : STILL_T * 0.08)
+    const rxRot = 0.28
+    const cyR = Math.cos(ryRot), syR = Math.sin(ryRot)
+    const cxR = Math.cos(rxRot), sxR = Math.sin(rxRot)
+    for (const v of shell.verts) {
+      const x1 = v.vx * cyR + v.vz * syR
+      const z1 = -v.vx * syR + v.vz * cyR
+      const y2 = v.vy * cxR - z1 * sxR
+      const z2 = v.vy * sxR + z1 * cxR
+      const persp = 1 + z2 / Math.max(1, card.shellR * 5)
+      v.x = card.cx + x1 * persp
+      v.y = card.cy + y2 * persp
+      v.z = z2 / Math.max(1, card.shellR)
+    }
+
+    ctx.globalCompositeOperation = 'lighter'
+    for (const e of shell.edges) {
+      const az = (e.a.z + e.b.z) * 0.5
+      ctx.strokeStyle = e.a.color
+      ctx.lineWidth = 0.55
+      ctx.globalAlpha = az < 0 ? 0.08 : 0.22
+      ctx.beginPath()
+      ctx.moveTo(e.a.x, e.a.y)
+      ctx.lineTo(e.b.x, e.b.y)
+      ctx.stroke()
+    }
+
+    const scaleK = clamp(card.shellR / 78, 0.45, 0.8)
+    const leadPrimary = BRAND_META[card.model.leadBrand].primary
+    blit(ctx, glowS(hasWait ? NEURAL_PALETTE.ask : leadPrimary, dpr), card.cx, card.cy, 76 * scaleK, 0.5)
+    blit(ctx, rayS(leadPrimary, dpr), card.cx, card.cy, 58 * scaleK, 0.62)
+    blit(ctx, pinS(leadPrimary, dpr), card.cx, card.cy, 12 * scaleK, 0.95)
+    drawBrandLeadMark(ctx, card.cx, card.cy, scaleK * 0.92, card.model.leadBrand, hasWait ? NEURAL_PALETTE.ask : leadPrimary, T, live, 0.9, false)
+
+    for (const v of shell.verts) {
+      const dAlpha = 0.28 + ((v.z + 1) * 0.5) * 0.55
+      blit(ctx, pinS(v.color, dpr), v.x, v.y, 7 * scaleK, dAlpha)
+    }
+
+    const outer = card.model.live.filter(n => n.kind !== 'lead')
+    const orbitRot = live && card.model.hasMotion ? T * 0.085 : 0
+    outer.forEach((n, idx) => {
+      const ang = (idx / Math.max(1, outer.length)) * TAU - Math.PI * 0.5 + orbitRot
+      const ox = card.cx + card.rx * Math.cos(ang)
+      const oy = card.cy + card.ry * Math.sin(ang)
+      const col = statusColor(n.status)
+      const pinCol = n.brand !== 'generic' ? BRAND_META[n.brand].primary : col
+      ctx.strokeStyle = col
+      ctx.lineWidth = 0.7
+      ctx.globalAlpha = 0.24
+      ctx.beginPath()
+      ctx.moveTo(card.cx, card.cy)
+      ctx.lineTo(ox, oy)
+      ctx.stroke()
+
+      blit(ctx, pinS(pinCol, dpr), ox, oy, 11 * scaleK, 0.92)
+      if (isAskStatus(n.status)) {
+        const q = ((T / 2.6) + idx * 0.3) % 1
+        ctx.strokeStyle = NEURAL_PALETTE.ask
+        ctx.lineWidth = 0.85
+        ctx.globalAlpha = 0.65 * (1 - q)
+        ctx.beginPath()
+        ctx.arc(ox, oy, 4 + q * 11, 0, TAU)
+        ctx.stroke()
+      }
+    })
+
+    ctx.globalCompositeOperation = 'source-over'
+    if (hasWait) {
+      const badge = `▲ ${card.model.counts.needsYou} NEEDS YOU`
+      ctx.font = `700 8px ${MONO}`
+      const bw = Math.ceil(measure(badge, ctx.font)) + 10
+      const bx = card.cellX + card.cellW - bw - 8, by = card.cellY + 8
+      ctx.fillStyle = NEURAL_PALETTE.ask
+      roundRectPath(ctx, bx, by, bw, 15, 3)
+      ctx.fill()
+      ctx.fillStyle = '#171105'
+      ctx.textBaseline = 'middle'
+      ctx.textAlign = 'center'
+      ctx.fillText(badge, bx + bw / 2, by + 8)
+    }
+
+    const fTitle = `600 11px ${SANS}`
+    const titleStr = fitText(card.title, fTitle, card.cellW - 20)
+    ctx.font = fTitle
+    ctx.fillStyle = NEURAL_PALETTE.ivory
+    ctx.globalAlpha = 0.95
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'alphabetic'
+    ctx.fillText(titleStr, card.cx, card.cellY + card.cellH - 18)
+
+    const c = card.model.counts
+    const fullParts: string[] = []
+    if (c.working) fullParts.push(`${c.working} working`)
+    else if (card.model.leadActive) fullParts.push(card.model.lead.status === 'thinking' ? 'lead thinking' : 'lead working')
+    if (c.returning) fullParts.push(`${c.returning} returning`)
+    if (c.failed) fullParts.push(`${c.failed} failed`)
+    if (c.settled) fullParts.push(`${c.settled} settled`)
+    const fullSub = fullParts.length ? fullParts.join(' · ') : 'idle'
+    const subFont = `600 9px ${MONO}`
+    let sub = fullSub
+    if (fullParts.length && measure(fullSub, subFont) > card.cellW - 14) {
+      const compactParts: string[] = []
+      if (c.working) compactParts.push(`${c.working} work`)
+      else if (card.model.leadActive) compactParts.push('lead work')
+      if (c.returning) compactParts.push(`${c.returning} ret`)
+      if (c.failed) compactParts.push(`${c.failed} fail`)
+      if (c.settled) compactParts.push(`${c.settled} done`)
+      sub = compactParts.join(' · ')
+    }
+    ctx.font = subFont
+    ctx.fillStyle = hasWait ? NEURAL_PALETTE.ask : c.working || card.model.leadActive ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted
+    ctx.globalAlpha = 0.82
+    ctx.fillText(fitText(sub, ctx.font, card.cellW - 14), card.cx, card.cellY + card.cellH - 6)
+  }
+
+  ctx.globalAlpha = 1
+  ctx.textAlign = 'left'
+}
+
+export function hitOverviewSession(cards: readonly OverviewSessionEntry[], x: number, y: number): string | null {
+  for (const card of cards) {
+    if (x >= card.cellX && x <= card.cellX + card.cellW && y >= card.cellY && y <= card.cellY + card.cellH) {
+      return card.sessionId
+    }
+  }
+  return null
+}
+
+/** True only when two sessions explicitly share a named workspace/project (never empty or "No project"). */
+export function sameRealProject(a: string | null | undefined, b: string | null | undefined): boolean {
+  const pa = a?.trim() ?? ''
+  const pb = b?.trim() ?? ''
+  if (!pa || !pb) return false
+  if (pa.toLowerCase() === 'no project' || pb.toLowerCase() === 'no project') return false
+  return pa === pb
+}
+
+/** Pairs of adjacent Live systems that belong to the same real project and earn a subtle constellation bridge. */
+export function liveCosmosBridges(cosmos: LiveCosmosState): [number, number][] {
+  const pairs: [number, number][] = []
+  for (let i = 0; i < cosmos.systems.length - 1; i++) {
+    if (sameRealProject(cosmos.systems[i].state.model.project, cosmos.systems[i + 1].state.model.project)) {
+      pairs.push([i, i + 1])
+    }
+  }
+  return pairs
+}
+
+const CROSS_KIND_RANK: Record<TeamCrossLink['kind'], number> = { send: 3, wait: 2, read: 1 }
+
+/** Resolved cross-session links directly connecting nodes across visible Live cosmos systems. */
+export function liveCosmosCrossTethers(cosmos: LiveCosmosState): LiveCrossTether[] {
+  const sysMap = new Map(cosmos.systems.map(s => [s.sessionId, s]))
+  const dedup = new Map<string, LiveCrossTether>()
+  for (const sys of cosmos.systems) {
+    for (const link of sys.state.model.crossLinks) {
+      const fromSys = sysMap.get(link.fromSessionId)
+      const toSys = sysMap.get(link.toSessionId)
+      if (!fromSys || !toSys || fromSys === toSys) continue
+      const fromNode = fromSys.state.model.byId.get(link.fromAgentId) ?? fromSys.state.model.lead
+      const toNode = toSys.state.model.byId.get(link.toAgentId) ?? toSys.state.model.lead
+      const key = `${link.fromSessionId}|${fromNode.id}|${link.toSessionId}|${toNode.id}`
+      const prev = dedup.get(key)
+      if (!prev || CROSS_KIND_RANK[link.kind] > CROSS_KIND_RANK[prev.kind] || (link.kind === prev.kind && link.updatedAt > prev.updatedAt)) {
+        dedup.set(key, {
+          fromSessionId: link.fromSessionId,
+          toSessionId: link.toSessionId,
+          fromNode,
+          toNode,
+          kind: prev && CROSS_KIND_RANK[prev.kind] > CROSS_KIND_RANK[link.kind] ? prev.kind : link.kind,
+          updatedAt: prev ? Math.max(prev.updatedAt, link.updatedAt) : link.updatedAt,
+        })
+      }
+    }
+  }
+  return [...dedup.values()].sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+function cosmosAnchors(count: number, width: number, height: number): [number, number][] {
+  const padX = 16
+  const padTop = 18
+  const padBot = 40
+  const usableW = Math.max(80, width - padX * 2)
+  const usableH = Math.max(80, height - padTop - padBot)
+  const portrait = height > width * 1.12
+
+  if (count <= 1) return [[width / 2, height / 2]]
+  if (count === 2) {
+    return portrait
+      ? [[width * 0.45, padTop + usableH * 0.24], [width * 0.55, padTop + usableH * 0.72]]
+      : [[padX + usableW * 0.27, padTop + usableH * 0.47], [padX + usableW * 0.73, padTop + usableH * 0.51]]
+  }
+  if (count === 3) {
+    return portrait
+      ? [[width * 0.44, padTop + usableH * 0.16], [width * 0.56, padTop + usableH * 0.48], [width * 0.44, padTop + usableH * 0.80]]
+      : [[width * 0.5, padTop + usableH * 0.27], [padX + usableW * 0.24, padTop + usableH * 0.70], [padX + usableW * 0.76, padTop + usableH * 0.70]]
+  }
+  if (count === 4) {
+    return portrait && width < 500
+      ? [
+          [width * 0.43, padTop + usableH * 0.12],
+          [width * 0.57, padTop + usableH * 0.37],
+          [width * 0.43, padTop + usableH * 0.62],
+          [width * 0.57, padTop + usableH * 0.87],
+        ]
+      : [
+          [padX + usableW * 0.26, padTop + usableH * 0.25],
+          [padX + usableW * 0.74, padTop + usableH * 0.29],
+          [padX + usableW * 0.26, padTop + usableH * 0.72],
+          [padX + usableW * 0.74, padTop + usableH * 0.76],
+        ]
+  }
+
+  const cols = width < 520 ? 2 : count <= 6 ? 3 : 4
+  const rows = Math.ceil(count / cols)
+  const cellW = usableW / cols
+  const cellH = usableH / rows
+  const out: [number, number][] = []
+  for (let i = 0; i < count; i++) {
+    const col = i % cols
+    const row = Math.floor(i / cols)
+    const rowCount = row === rows - 1 ? count - row * cols : cols
+    const rowStartX = padX + ((cols - rowCount) * cellW) / 2
+    const cx = rowStartX + (col + 0.5) * cellW
+    const stagger = (col % 2 === 1 ? 0.045 : -0.045) * cellH
+    const cy = padTop + (row + 0.47) * cellH + stagger
+    out.push([cx, cy])
+  }
+  return out
+}
+
+export function buildLiveCosmos(
+  sessions: readonly SessionInfo[],
+  teamSnapshots: Record<string, TeamSnapshot>,
+  viewport: NeuralViewport,
+  prevStatesMap: Map<string, NeuralRenderState>,
+  clock: number,
+  animated: boolean,
+  prevSlotOrder: readonly string[] = [],
+): LiveCosmosState {
+  const entries = sessions
+    .map(s => {
+      const snap = teamSnapshots[s.id]
+      if (!snap) return null
+      const model = buildNeuralModel(snap)
+      return {
+        session: s,
+        snapshot: snap,
+        model,
+        updatedAt: snap.updatedAt ?? s.lastActivityTime ?? 0,
+      }
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+
+  const activeDirect = entries.filter(e => e.model.hasMotion)
+  const linkedPartnerIds = new Set<string>()
+  for (const act of activeDirect) {
+    for (const link of act.snapshot.crossLinks ?? []) {
+      if (link.fromSessionId === act.session.id) linkedPartnerIds.add(link.toSessionId)
+      if (link.toSessionId === act.session.id && link.kind !== 'read') linkedPartnerIds.add(link.fromSessionId)
+    }
+  }
+  const working = entries.filter(e => e.model.hasMotion || linkedPartnerIds.has(e.session.id))
+
+  let ordered: typeof working
+  if (prevSlotOrder.length > 0 && working.length > 0) {
+    const workingById = new Map(working.map(w => [w.session.id, w]))
+    ordered = []
+    for (const id of prevSlotOrder) {
+      const w = workingById.get(id)
+      if (w) {
+        ordered.push(w)
+        workingById.delete(id)
+      }
+    }
+    const additions = [...workingById.values()].sort((a, b) =>
+      (a.model.project ?? '').localeCompare(b.model.project ?? '') ||
+      a.session.startTime - b.session.startTime ||
+      a.session.id.localeCompare(b.session.id),
+    )
+    for (const add of additions) {
+      let insertAt = -1
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        if (sameRealProject(ordered[i].model.project, add.model.project)) {
+          insertAt = i + 1
+          break
+        }
+      }
+      if (insertAt >= 0) ordered.splice(insertAt, 0, add)
+      else ordered.push(add)
+    }
+  } else {
+    const groupKey = (e: (typeof working)[number]) => {
+      const p = e.model.project?.trim() ?? ''
+      return p && p.toLowerCase() !== 'no project' ? `proj:${p}` : `solo:${e.session.id}`
+    }
+    const groups = new Map<string, typeof working>()
+    for (const w of working) {
+      const k = groupKey(w)
+      const list = groups.get(k)
+      if (list) list.push(w)
+      else groups.set(k, [w])
+    }
+    const sortedGroups = [...groups.values()].map(list =>
+      list.sort((a, b) => a.session.startTime - b.session.startTime || a.session.id.localeCompare(b.session.id)),
+    )
+    sortedGroups.sort((a, b) => a[0].session.startTime - b[0].session.startTime || a[0].session.id.localeCompare(b[0].session.id))
+    ordered = sortedGroups.flat()
+  }
+
+  const isFallbackIdle = activeDirect.length === 0 && ordered.length === 0
+  let chosen = ordered
+  if (isFallbackIdle && entries.length) {
+    const sorted = [...entries].sort((a, b) => b.updatedAt - a.updatedAt)
+    chosen = [sorted[0]]
+  }
+
+  const maxSystems = viewport.width < 520 ? 6 : 8
+  const slice = chosen.slice(0, maxSystems)
+  if (!slice.length) {
+    return { systems: [], slotOrder: [], viewport, hasMotion: false, isFallbackIdle, totalWorking: 0, totalNeedsYou: 0 }
+  }
+
+  if (slice.length === 1) {
+    const item = slice[0]
+    const prev = prevStatesMap.get(item.session.id) ?? null
+    const state = layoutNeuralScene(item.model, viewport, prev)
+    const targetCx = state.cx
+    const targetCy = state.cy
+    if (prev && animated && prev.viewport.width === viewport.width && prev.viewport.height === viewport.height) {
+      state.cx = prev.cx
+      state.cy = prev.cy
+      updateNeuralOrbits(state, clock, animated)
+    }
+    detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated)
+    prevStatesMap.set(item.session.id, state)
+    const labelY = clamp(state.cy + state.ry + 24, 28, viewport.height - 16)
+    const budget = Math.max(state.rx, state.ry)
+    return {
+      systems: [{
+        sessionId: item.session.id,
+        title: item.model.title,
+        project: item.model.project,
+        state,
+        targetCx,
+        targetCy,
+        budget,
+        labelY,
+        isFallbackIdle,
+      }],
+      slotOrder: isFallbackIdle ? [] : [item.session.id],
+      viewport,
+      hasMotion: item.model.hasMotion,
+      isFallbackIdle,
+      totalWorking: item.model.counts.working,
+      totalNeedsYou: item.model.counts.needsYou,
+    }
+  }
+
+  const anchors = cosmosAnchors(slice.length, viewport.width, viewport.height)
+  const systems: LiveCosmosSystem[] = []
+  let totalWorking = 0
+  let totalNeedsYou = 0
+
+  for (let i = 0; i < slice.length; i++) {
+    const item = slice[i]
+    const [targetCx, targetCy] = anchors[i]
+    let minPairDist = Infinity
+    for (let j = 0; j < anchors.length; j++) {
+      if (i === j) continue
+      const d = Math.hypot(targetCx - anchors[j][0], targetCy - anchors[j][1])
+      if (d < minPairDist) minPairDist = d
+    }
+    const wallClear = Math.min(targetCx - 14, viewport.width - 14 - targetCx, targetCy - 14, viewport.height - 46 - targetCy)
+    const budget = Math.max(28, Math.min(wallClear, minPairDist * 0.44))
+    const k = clamp(budget / 135, 0.52, 0.96)
+    const shellR = clamp(budget * (item.model.solo ? 0.5 : item.model.dust.length >= 24 ? 0.48 : 0.42), 18, 86)
+    const rx = Math.min(budget * 0.92, shellR + Math.max(16, budget * 0.33))
+    const ry = Math.min(budget * 0.84, shellR + Math.max(14, budget * 0.28))
+
+    const prev = prevStatesMap.get(item.session.id) ?? null
+    const state = layoutNeuralScene(item.model, viewport, prev, { cx: targetCx, cy: targetCy, rx, ry, shellR, k })
+    if (prev && animated && prev.viewport.width === viewport.width && prev.viewport.height === viewport.height) {
+      state.cx = prev.cx
+      state.cy = prev.cy
+      updateNeuralOrbits(state, clock, animated)
+    }
+    detectSettledTransitions(prev, state, clock, state.model.hasMotion, animated)
+    prevStatesMap.set(item.session.id, state)
+
+    const labelY = clamp(state.cy + ry + 24, state.cy + shellR + 22, viewport.height - 18)
+    totalWorking += item.model.counts.working
+    totalNeedsYou += item.model.counts.needsYou
+    systems.push({
+      sessionId: item.session.id,
+      title: item.model.title,
+      project: item.model.project,
+      state,
+      targetCx,
+      targetCy,
+      budget,
+      labelY,
+      isFallbackIdle: false,
+    })
+  }
+
+  return {
+    systems,
+    slotOrder: slice.map(s => s.session.id),
+    viewport,
+    hasMotion: systems.some(s => s.state.model.hasMotion),
+    isFallbackIdle: false,
+    totalWorking,
+    totalNeedsYou,
+  }
+}
+
+export function stepLiveCosmos(
+  cosmos: LiveCosmosState,
+  dtSec: number,
+  motion: NeuralMotion,
+  hoverTarget: LiveTarget | null,
+  selectedTarget: LiveTarget | null,
+): void {
+  const snap = motion === 'still'
+  const lerp = snap ? 1 : Math.min(1, 1 - Math.exp(-9 * Math.max(0, dtSec)))
+  const single = cosmos.systems.length === 1
+
+  for (const sys of cosmos.systems) {
+    const s = sys.state
+    const dx = sys.targetCx - s.cx
+    const dy = sys.targetCy - s.cy
+    if (snap || Math.hypot(dx, dy) <= 0.5) {
+      s.cx = sys.targetCx
+      s.cy = sys.targetCy
+    } else {
+      s.cx += dx * lerp
+      s.cy += dy * lerp
+    }
+    sys.labelY = single
+      ? clamp(s.cy + s.ry + 24, 28, cosmos.viewport.height - 16)
+      : clamp(s.cy + s.ry + 24, s.cy + s.model.shell.r + 22, cosmos.viewport.height - 18)
+    const hId = hoverTarget?.sessionId === sys.sessionId ? hoverTarget.nodeId : null
+    const sId = selectedTarget?.sessionId === sys.sessionId ? selectedTarget.nodeId : null
+    stepNeuralSimulation(s, dtSec, motion, hId, sId)
+  }
+}
+
+/** Paint ONE seamless nebula/starfield backdrop behind all active systems onto an OFFSCREEN canvas. */
+export function paintLiveCosmosBackdrop(g: CanvasRenderingContext2D, cosmos: LiveCosmosState): void {
+  const { width, height } = cosmos.viewport
+  if (cosmos.systems.length === 1) {
+    const s = cosmos.systems[0].state
+    const brandCol = s.model.counts.needsYou > 0 ? NEURAL_PALETTE.ask : BRAND_META[s.model.leadBrand].primary
+    paintNeuralBackdrop(g, width, height, s.cx, s.cy, s.model.shell.r, s.rx, s.ry, s.model.solo, s.model.hasSubLeads, s.narrow, brandCol)
+    return
+  }
+
+  const M = Math.max(width, height)
+  const bg = g.createLinearGradient(0, 0, 0, height)
+  bg.addColorStop(0, NEURAL_PALETTE.bgTop)
+  bg.addColorStop(0.55, NEURAL_PALETTE.bgMid)
+  bg.addColorStop(1, NEURAL_PALETTE.bgBot)
+  g.fillStyle = bg
+  g.fillRect(0, 0, width, height)
+
+  const step = 26
+  for (let y = 18; y < height - 10; y += step) {
+    for (let x = 18; x < width - 10; x += step) {
+      g.fillStyle = rgba('#ebe0c6', 0.028)
+      g.fillRect(x, y, 1, 1)
+    }
+  }
+
+  for (const sys of cosmos.systems) {
+    const { cx, cy, model } = sys.state
+    const ask = model.counts.needsYou > 0
+    const haloCol = ask ? NEURAL_PALETTE.ask : BRAND_META[model.leadBrand].primary
+    const rad = Math.max(sys.budget * 1.35, 95)
+    const neb = g.createRadialGradient(cx, cy, 4, cx, cy, rad)
+    neb.addColorStop(0, rgba(haloCol, 0.09))
+    neb.addColorStop(0.45, rgba(NEURAL_PALETTE.run, 0.032))
+    neb.addColorStop(1, 'rgba(0,0,0,0)')
+    g.fillStyle = neb
+    g.beginPath()
+    g.arc(cx, cy, rad, 0, TAU)
+    g.fill()
+
+    g.strokeStyle = rgba('#ebe0c6', 0.045)
+    g.lineWidth = 0.75
+    g.beginPath()
+    g.arc(cx, cy, model.shell.r * 1.15, 0, TAU)
+    g.stroke()
+  }
+
+  const vg = g.createRadialGradient(width / 2, height / 2, M * 0.28, width / 2, height / 2, M * 0.85)
+  vg.addColorStop(0, 'rgba(0,0,0,0)')
+  vg.addColorStop(1, 'rgba(4,5,4,0.52)')
+  g.fillStyle = vg
+  g.fillRect(0, 0, width, height)
+}
+
+function drawCrossTethers(
+  ctx: CanvasRenderingContext2D,
+  tethers: readonly LiveCrossTether[],
+  T: number,
+  live: boolean,
+  rich: boolean,
+  dpr: number,
+): void {
+  if (!tethers.length) return
+  ctx.lineCap = 'round'
+  for (let i = 0; i < tethers.length; i++) {
+    const t = tethers[i]
+    const primary = t.kind === 'send' ? NEURAL_PALETTE.call : t.kind === 'wait' ? NEURAL_PALETTE.ask : NEURAL_PALETTE.sent
+    const secondary = t.kind === 'read' ? NEURAL_PALETTE.run : NEURAL_PALETTE.think
+
+    // 1. Stretched origin pull filament from the lending Lead's shell socket to the pulled-out pinned sub-agent
+    if (t.pinned && t.originX !== undefined && t.originY !== undefined) {
+      const ox = t.originX, oy = t.originY
+      const px = t.toNode.x, py = t.toNode.y
+      const odx = px - ox, ody = py - oy, oDist = Math.hypot(odx, ody) || 1
+      const omx = (ox + px) * 0.5 - (ody / oDist) * Math.min(24, oDist * 0.18)
+      const omy = (oy + py) * 0.5 + (odx / oDist) * Math.min(24, oDist * 0.18)
+
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.strokeStyle = secondary
+      ctx.lineWidth = 0.85
+      ctx.globalAlpha = 0.34
+      ctx.setLineDash([2, 3.5])
+      ctx.beginPath()
+      ctx.moveTo(ox, oy)
+      ctx.quadraticCurveTo(omx, omy, px, py)
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      // Faint vacated shell socket ring on the old shell
+      ctx.strokeStyle = primary
+      ctx.lineWidth = 0.8
+      ctx.globalAlpha = 0.42
+      ctx.beginPath()
+      ctx.arc(ox, oy, 4.5, 0, TAU)
+      ctx.stroke()
+    }
+
+    const dx = t.toNode.x - t.fromNode.x
+    const dy = t.toNode.y - t.fromNode.y
+    const dist = Math.hypot(dx, dy) || 1
+    const ux = dx / dist, uy = dy / dist
+    const pad0 = t.fromNode.kind === 'lead' ? 14 : t.fromNode.r * t.fromNode.orbitScale + 5
+    const pad1 = t.pinned ? 11 : t.toNode.kind === 'lead' ? 14 : t.toNode.r * t.toNode.orbitScale + 6
+    const x0 = t.fromNode.x + ux * pad0, y0 = t.fromNode.y + uy * pad0
+    const x1 = t.toNode.x - ux * pad1, y1 = t.toNode.y - uy * pad1
+    const len = Math.hypot(x1 - x0, y1 - y0)
+
+    if (len >= 8) {
+      const nx = -uy, ny = ux
+      const curve = clamp(len * 0.2, 12, 62) * (i % 2 === 0 ? 1 : -1)
+      const mx = (x0 + x1) * 0.5 + nx * curve
+      const my = (y0 + y1) * 0.5 + ny * curve
+
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.strokeStyle = primary
+      ctx.lineWidth = t.pinned ? 1.55 : 1.3
+      ctx.globalAlpha = t.pinned ? 0.78 : 0.58
+      if (!t.pinned) ctx.setLineDash([4, 4])
+      ctx.beginPath()
+      ctx.moveTo(x0, y0)
+      ctx.quadraticCurveTo(mx, my, x1, y1)
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      ctx.strokeStyle = secondary
+      ctx.lineWidth = 0.9
+      ctx.globalAlpha = t.pinned ? 0.48 : 0.36
+      ctx.beginPath()
+      ctx.moveTo(x0, y0)
+      ctx.quadraticCurveTo(mx + nx * 5.5, my + ny * 5.5, x1, y1)
+      ctx.stroke()
+
+      const qxy = (u: number): [number, number] => {
+        const w = 1 - u
+        return [w * w * x0 + 2 * w * u * mx + u * u * x1, w * w * y0 + 2 * w * u * my + u * u * y1]
+      }
+      const beads = rich ? 3 : 2
+      for (let b = 0; b < beads; b++) {
+        const ph = live ? ((T * 0.6 + b / beads + i * 0.21) % 1 + 1) % 1 : (0.28 + b * 0.35) % 1
+        const [bx, by] = qxy(ph)
+        blit(ctx, pinS(b % 2 === 0 ? primary : secondary, dpr), bx, by, 13, 0.95)
+      }
+      if (rich && t.kind === 'send') {
+        const retPh = live ? 1 - (((T * 0.44 + i * 0.37) % 1 + 1) % 1) : 0.62
+        const [rx, ry] = qxy(retPh)
+        blit(ctx, pinS(NEURAL_PALETTE.run, dpr), rx, ry, 10, 0.8)
+      }
+    }
+
+    // 2. Borrowed pinned sub-agent body & rotating Pin-Lock Reticle OR Lead-to-Lead relay ring
+    const bMeta = BRAND_META[t.toNode.brand]
+    const nodeCol = t.toNode.brand !== 'generic' ? bMeta.primary : primary
+    if (t.pinned) {
+      ctx.globalCompositeOperation = 'lighter'
+      blit(ctx, glowS(nodeCol, dpr), t.toNode.x, t.toNode.y, 44, 0.38)
+      blit(ctx, pinS(primary, dpr), t.toNode.x, t.toNode.y, 20, 0.96)
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = 1
+      ctx.fillStyle = mixHex(nodeCol, '#ffffff', 0.72)
+      ctx.beginPath()
+      ctx.arc(t.toNode.x, t.toNode.y, 3.0, 0, TAU)
+      ctx.fill()
+      drawBrandNodeGlyph(ctx, t.toNode, primary, true, T, live, 0.6, 1, 1.05)
+      drawPinLockReticle(ctx, t.toNode.x, t.toNode.y, 8.2, primary, secondary, T, live, 0.95)
+    } else {
+      const endR = (t.toNode.kind === 'dust' ? 6.5 : t.toNode.r * t.toNode.orbitScale + 4.5)
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.strokeStyle = primary
+      ctx.lineWidth = 1.05
+      ctx.globalAlpha = 0.72
+      ctx.beginPath()
+      ctx.arc(t.toNode.x, t.toNode.y, endR, 0, TAU)
+      ctx.stroke()
+      ctx.strokeStyle = secondary
+      ctx.lineWidth = 0.75
+      ctx.globalAlpha = 0.52
+      ctx.beginPath()
+      ctx.arc(t.toNode.x, t.toNode.y, endR + 3, 0, TAU)
+      ctx.stroke()
+    }
+  }
+}
+
+export function renderLiveCosmosFrame(
+  ctx: CanvasRenderingContext2D,
+  cosmos: LiveCosmosState,
+  time: number,
+  motion: NeuralMotion,
+  hoverTarget: LiveTarget | null,
+  selectedTarget: LiveTarget | null,
+  dpr: number,
+): { sessionId: string; pill: PlacedPill }[] {
+  const live = motion !== 'still'
+  const rich = motion === 'full'
+  const T = live ? time : STILL_T
+  const pills: { sessionId: string; pill: PlacedPill }[] = []
+  const sysById = new Map(cosmos.systems.map(s => [s.sessionId, s]))
+
+  const tethers = liveCosmosCrossTethers(cosmos)
+  const tetheredPairs = new Set<string>()
+  const hiddenBySession = new Map<string, Set<string>>()
+  for (const t of tethers) {
+    tetheredPairs.add(`${t.fromSessionId}\0${t.toSessionId}`)
+    tetheredPairs.add(`${t.toSessionId}\0${t.fromSessionId}`)
+    if (t.toNode.kind !== 'lead') {
+      const set = hiddenBySession.get(t.toSessionId)
+      if (set) set.add(t.toNode.id)
+      else hiddenBySession.set(t.toSessionId, new Set([t.toNode.id]))
+    }
+  }
+
+  const bridges = liveCosmosBridges(cosmos)
+  if (bridges.length > 0) {
+    ctx.globalCompositeOperation = 'lighter'
+    for (const [i, j] of bridges) {
+      const aSys = cosmos.systems[i]
+      const bSys = cosmos.systems[j]
+      if (tetheredPairs.has(`${aSys.sessionId}\0${bSys.sessionId}`)) continue
+      const a = aSys.state
+      const b = bSys.state
+      const dx = b.cx - a.cx, dy = b.cy - a.cy, len = Math.hypot(dx, dy) || 1
+      const padA = a.model.shell.r * 1.05
+      const padB = b.model.shell.r * 1.05
+      if (len <= padA + padB) continue
+      const ux = dx / len, uy = dy / len
+      const x0 = a.cx + ux * padA, y0 = a.cy + uy * padA
+      const x1 = b.cx - ux * padB, y1 = b.cy - uy * padB
+      ctx.strokeStyle = NEURAL_PALETTE.call
+      ctx.lineWidth = 0.75
+      ctx.globalAlpha = 0.14
+      ctx.setLineDash([2, 6])
+      ctx.beginPath()
+      ctx.moveTo(x0, y0)
+      ctx.lineTo(x1, y1)
+      ctx.stroke()
+      ctx.setLineDash([])
+      if (live) {
+        const ph = ((T * 0.14 + i * 0.37) % 1 + 1) % 1
+        blit(ctx, pinS(NEURAL_PALETTE.call, dpr), x0 + (x1 - x0) * ph, y0 + (y1 - y0) * ph, 8, 0.38)
+      }
+    }
+  }
+
+  const realProjects = new Set(
+    cosmos.systems
+      .map(s => s.project?.trim() ?? '')
+      .filter(p => p.length > 0 && p.toLowerCase() !== 'no project'),
+  )
+  const multiProject = realProjects.size >= 2
+
+  const focusSysId =
+    (hoverTarget?.nodeId ? hoverTarget.sessionId : null) ??
+    (selectedTarget?.nodeId ? selectedTarget.sessionId : null)
+
+  const pendingSysLabels: Array<{
+    sys: LiveCosmosSystem
+    sysDim: number
+    titleStr: string
+    sub: string
+    subFont: string
+    subCol: string
+    w: number
+  }> = []
+
+  for (const sys of cosmos.systems) {
+    const sysDim = !focusSysId || focusSysId === sys.sessionId ? 1 : 0.42
+    const hId = hoverTarget?.sessionId === sys.sessionId ? hoverTarget.nodeId : null
+    const sId = selectedTarget?.sessionId === sys.sessionId ? selectedTarget.nodeId : null
+    const sysPills = renderNeuralFrame(ctx, sys.state, time, motion, hId, sId, dpr, {
+      sysDim,
+      skipPills: true,
+      hiddenNodeIds: hiddenBySession.get(sys.sessionId),
+    })
+    for (const pill of sysPills) pills.push({ sessionId: sys.sessionId, pill })
+
+    if (cosmos.systems.length >= 2) {
+      const colLimit = cosmos.viewport.width < 520 && cosmos.systems.length >= 5
+        ? Math.floor(cosmos.viewport.width / 2) - 10
+        : Math.max(180, Math.floor(cosmos.viewport.width / Math.min(3, cosmos.systems.length)) - 14)
+      const maxTitleW = clamp(Math.max(colLimit - 6, sys.budget * 2.2), 144, 300)
+      const maxSubW = clamp(Math.max(colLimit, sys.budget * 2.6), 166, 360)
+      const fTitle = `600 11px ${SANS}`
+      const titleStr = fitText(sys.title, fTitle, maxTitleW)
+
+      const c = sys.state.model.counts
+      const fullParts: string[] = []
+      if (c.needsYou) fullParts.push(`▲ ${c.needsYou} needs you`)
+      if (c.working) fullParts.push(`${c.working} working`)
+      else if (sys.state.model.leadActive) fullParts.push(sys.state.model.lead.status === 'thinking' ? 'lead thinking' : 'lead working')
+      if (c.returning) fullParts.push(`${c.returning} ret`)
+      if (c.failed) fullParts.push(`${c.failed} fail`)
+      if (c.settled) fullParts.push(`${c.settled} done`)
+      const hasProj = Boolean(sys.project && sys.project.toLowerCase() !== 'no project')
+      const prefix = multiProject && hasProj ? `${sys.project} · ` : ''
+      let subFont = `600 9px ${MONO}`
+      let sub = `${prefix}${fullParts.length ? fullParts.join(' · ') : 'idle'}`
+      if (fullParts.length && measure(sub, subFont) > maxSubW) {
+        const compactParts: string[] = []
+        if (c.needsYou) compactParts.push(`▲ ${c.needsYou} ask`)
+        if (c.working) compactParts.push(`${c.working} work`)
+        else if (sys.state.model.leadActive) compactParts.push(sys.state.model.lead.status === 'thinking' ? 'lead think' : 'lead work')
+        if (c.returning) compactParts.push(`${c.returning} ret`)
+        if (c.failed) compactParts.push(`${c.failed} fail`)
+        if (c.settled) compactParts.push(`${c.settled} done`)
+        sub = fitText(`${prefix}${compactParts.join(' · ')}`, subFont, maxSubW)
+        if (measure(sub, subFont) > maxSubW) {
+          subFont = `600 8px ${MONO}`
+          sub = fitText(`${prefix}${compactParts.join(' · ')}`, subFont, maxSubW)
+        }
+      } else {
+        sub = fitText(sub, subFont, maxSubW)
+      }
+      const subCol = c.needsYou > 0
+        ? NEURAL_PALETTE.ask
+        : c.working > 0 || sys.state.model.leadActive
+        ? NEURAL_PALETTE.run
+        : NEURAL_PALETTE.muted
+      const boxW = Math.ceil(Math.max(measure(titleStr, fTitle), measure(sub, subFont))) + 10
+      pendingSysLabels.push({ sys, sysDim, titleStr, sub, subFont, subCol, w: boxW })
+    }
+  }
+
+  // Pull borrowed sub-agents OUT of the old Lead's shell into the tractor-beam corridor pinned toward the New Lead
+  const pinnedByPair = new Map<string, LiveCrossTether[]>()
+  for (const t of tethers) {
+    if (t.toNode.kind === 'lead') continue
+    const key = `${t.fromSessionId}\0${t.toSessionId}`
+    const arr = pinnedByPair.get(key)
+    if (arr) arr.push(t)
+    else pinnedByPair.set(key, [t])
+  }
+
+  const touchedSessions = new Set<string>()
+  for (const group of pinnedByPair.values()) {
+    const first = group[0]
+    const fromSys = sysById.get(first.fromSessionId)
+    const toSys = sysById.get(first.toSessionId)
+    if (!fromSys || !toSys) continue
+    const dx = fromSys.state.cx - toSys.state.cx
+    const dy = fromSys.state.cy - toSys.state.cy
+    const dist = Math.hypot(dx, dy) || 1
+    const ux = dx / dist, uy = dy / dist
+    const nx = -uy, ny = ux
+    const distFromHost = clamp(
+      fromSys.state.model.shell.r + 28,
+      dist * 0.36,
+      Math.max(fromSys.state.model.shell.r + 24, dist - Math.min(toSys.state.model.shell.r * 0.6, dist * 0.35)),
+    )
+
+    group.forEach((t, idx) => {
+      t.originX = t.toNode.x
+      t.originY = t.toNode.y
+      const fan = (idx - (group.length - 1) / 2) * 24
+      const sway = live ? Math.sin(T * 2.4 + idx * 1.3) * 2.0 : 0
+      const pinX = fromSys.state.cx - ux * distFromHost + nx * (fan + sway)
+      const pinY = fromSys.state.cy - uy * distFromHost + ny * (fan + sway)
+      t.pinX = pinX
+      t.pinY = pinY
+      t.pinned = true
+      t.toNode.x = pinX
+      t.toNode.y = pinY
+      t.toNode.z = 0.9
+      t.toNode.orbitZ = 0.9
+      t.toNode.orbitScale = 1.16
+      touchedSessions.add(toSys.sessionId)
+    })
+  }
+
+  // Refresh label pill coordinates for any pulled-out pinned sub-agent so hover/needs-you pills track the new position
+  if (touchedSessions.size) {
+    for (let i = pills.length - 1; i >= 0; i--) {
+      if (touchedSessions.has(pills[i].sessionId)) pills.splice(i, 1)
+    }
+    for (const sid of touchedSessions) {
+      const sys = sysById.get(sid)
+      if (!sys) continue
+      const hId = hoverTarget?.sessionId === sid ? hoverTarget.nodeId : null
+      const sId = selectedTarget?.sessionId === sid ? selectedTarget.nodeId : null
+      const updated = computeVisibleLabels(sys.state, hId ?? sId, dpr)
+      for (const pill of updated) pills.push({ sessionId: sid, pill })
+    }
+  }
+
+  // Draw glowing cross-session borrowed-worker tethers & pinned node bodies
+  drawCrossTethers(ctx, tethers, T, live, rich, dpr)
+
+  // Draw collision-free system titles + summaries (flipping above or nudging clear when handoff companions are close)
+  if (pendingSysLabels.length) {
+    const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = []
+    const obstacles = [
+      ...cosmos.systems.map(s => {
+        const r = Math.max(s.state.model.shell.r + 8, s.state.ry * 0.72)
+        return { x: s.state.cx - r, y: s.state.cy - r, w: r * 2, h: r * 2, sid: s.sessionId }
+      }),
+      ...tethers.filter(t => t.pinned).map(t => ({
+        x: t.toNode.x - 16, y: t.toNode.y - 16, w: 32, h: 32, sid: '',
+      })),
+    ]
+    const boxH = 26
+    const maxW = cosmos.viewport.width
+    const maxH = cosmos.viewport.height
+
+    for (const item of pendingSysLabels) {
+      const { sys, sysDim, titleStr, sub, subFont, subCol, w } = item
+      const s = sys.state
+      const baseTopBelow = clamp(sys.labelY - 11, 10, maxH - boxH - 4)
+      const baseTopAbove = clamp(s.cy - Math.max(s.ry, s.model.shell.r) - 24, 6, maxH - boxH - 4)
+      const cxClamped = clamp(s.cx, w * 0.5 + 8, Math.max(w * 0.5 + 8, maxW - w * 0.5 - 8))
+      const candidates = [
+        { cx: cxClamped, top: baseTopBelow, pref: 0 },
+        { cx: cxClamped, top: baseTopAbove, pref: 80 },
+        { cx: clamp(s.cx + 56, w * 0.5 + 8, Math.max(w * 0.5 + 8, maxW - w * 0.5 - 8)), top: baseTopBelow, pref: 220 },
+        { cx: clamp(s.cx - 56, w * 0.5 + 8, Math.max(w * 0.5 + 8, maxW - w * 0.5 - 8)), top: baseTopBelow, pref: 220 },
+        { cx: cxClamped, top: clamp(baseTopBelow + 28, 10, maxH - boxH - 4), pref: 340 },
+        { cx: cxClamped, top: clamp(baseTopAbove - 28, 6, maxH - boxH - 4), pref: 380 },
+      ]
+
+      let chosen = candidates[0]
+      let bestCost = Infinity
+      for (const c of candidates) {
+        const bx = c.cx - w / 2
+        const by = c.top
+        let cost = c.pref
+        for (const p of placedBoxes) {
+          const ix = Math.min(bx + w + 6, p.x + p.w) - Math.max(bx - 6, p.x)
+          const iy = Math.min(by + boxH + 4, p.y + p.h) - Math.max(by - 4, p.y)
+          if (ix > 0 && iy > 0) cost += ix * iy * 25
+        }
+        for (const ob of obstacles) {
+          if (ob.sid === sys.sessionId) continue
+          const ix = Math.min(bx + w, ob.x + ob.w) - Math.max(bx, ob.x)
+          const iy = Math.min(by + boxH, ob.y + ob.h) - Math.max(by, ob.y)
+          if (ix > 0 && iy > 0) cost += ix * iy * 12
+        }
+        if (cost < bestCost) {
+          bestCost = cost
+          chosen = c
+        }
+        if (cost === 0) break
+      }
+
+      placedBoxes.push({ x: chosen.cx - w / 2, y: chosen.top, w, h: boxH })
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.font = `600 11px ${SANS}`
+      ctx.fillStyle = NEURAL_PALETTE.ivory
+      ctx.globalAlpha = 0.92 * sysDim
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'alphabetic'
+      ctx.fillText(titleStr, chosen.cx, chosen.top + 11)
+
+      ctx.font = subFont
+      ctx.fillStyle = subCol
+      ctx.globalAlpha = 0.85 * sysDim
+      ctx.fillText(sub, chosen.cx, chosen.top + 22)
+    }
+  }
+
+  // Always keep Needs-You / Hover labels crisply legible on top of all nodes and beams
+  if (pills.length) drawPlacedPills(ctx, pills.map(p => p.pill))
+
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.globalAlpha = 1
+  ctx.textAlign = 'left'
+  return pills
+}
+
+export function hitLiveCosmos(
+  cosmos: LiveCosmosState,
+  x: number,
+  y: number,
+  pills: readonly { sessionId: string; pill: PlacedPill }[],
+): LiveTarget | null {
+  for (const t of liveCosmosCrossTethers(cosmos)) {
+    if (t.toNode.kind !== 'lead' && Math.hypot(t.toNode.x - x, t.toNode.y - y) <= 15) {
+      return { sessionId: t.toSessionId, nodeId: t.toNode.id }
+    }
+  }
+  for (const sys of cosmos.systems) {
+    const sysPills = pills.filter(p => p.sessionId === sys.sessionId).map(p => p.pill)
+    const nodeId = hitNeuralNode(sys.state, x, y, sysPills)
+    if (nodeId) return { sessionId: sys.sessionId, nodeId }
+  }
+  for (const sys of cosmos.systems) {
+    const s = sys.state
+    const nx = (x - s.cx) / Math.max(1, s.rx + 16)
+    const ny = (y - s.cy) / Math.max(1, s.ry + 28)
+    if (nx * nx + ny * ny <= 1) return { sessionId: sys.sessionId, nodeId: null }
+  }
+  return null
+}

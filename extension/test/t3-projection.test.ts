@@ -328,3 +328,71 @@ test('a live child run overrides only a successful old wrapper, preserving expli
  result=projectT3Teams(data,null).find(t=>t.session.id==='t3:lead')!
  assert.equal((result.event.payload.team as TeamSnapshot).agents.find(a=>a.id==='t3-agent:worker')!.status,'cancelled')
 })
+
+test('projects cross-session thread calls into deduplicated crossLinks on both teams and omits when empty', () => {
+ const base = fixture()
+ assert.equal('crossLinks' in (projectT3Teams(base, null)[0].event.payload.team as TeamSnapshot), false)
+ const data = fixture()
+ data.threads.push({ ...data.threads[0], thread_id: 'lead2', title: 'Handoff Lead', created_at: '2026-01-01T00:05:00.000Z', updated_at: '2026-01-01T00:06:00.000Z' })
+ data.crossCalls = [
+   row({ thread_id: 'lead', tool_name: 'mcp__t3-code__t3_thread_send', target_thread_id: 'worker', updated_at: '2026-01-01T00:07:00.000Z' }),
+   row({ thread_id: 'lead2', tool_name: 'mcp__t3-code__t3_thread_read', target_thread_id: 'worker', updated_at: '2026-01-01T00:06:30.000Z' }),
+   row({ thread_id: 'lead2', tool_name: 'mcp__t3-code__t3_thread_send', target_thread_id: 'worker', updated_at: '2026-01-01T00:06:00.000Z' }),
+ ]
+ const teams = projectT3Teams(data, null)
+ const t1 = teams.find(t => t.session.id === 't3:lead')!.event.payload.team as TeamSnapshot
+ const t2 = teams.find(t => t.session.id === 't3:lead2')!.event.payload.team as TeamSnapshot
+ assert.equal(t1.crossLinks?.length, 1)
+ assert.deepEqual(t1.crossLinks, t2.crossLinks)
+ assert.deepEqual(t2.crossLinks?.[0], {
+   fromSessionId: 't3:lead2',
+   fromAgentId: 't3-agent:lead2',
+   toSessionId: 't3:lead',
+   toAgentId: 't3-agent:worker',
+   kind: 'send',
+   updatedAt: Date.parse('2026-01-01T00:06:30.000Z'),
+ })
+})
+
+test('drops finished Lead crossLinks when worker completed a later run or was superseded by a newer Lead', () => {
+ const data = fixture()
+ data.threads.push(
+   { ...data.threads[0], thread_id: 'oldLead', title: 'Old Handoff', created_at: '2026-01-01T00:01:00.000Z', updated_at: '2026-01-01T00:04:00.000Z' },
+   { ...data.threads[0], thread_id: 'newLead', title: 'New Handoff', created_at: '2026-01-01T00:08:00.000Z', updated_at: '2026-01-01T00:12:00.000Z' },
+ )
+ data.runs.push(
+   row({ run_id: 'r-old', thread_id: 'oldLead', ordinal: 1, status: 'completed', completed_at: '2026-01-01T00:04:10.000Z' }),
+   row({ run_id: 'r-new', thread_id: 'newLead', ordinal: 1, status: 'running' }),
+   row({ run_id: 'r-w-done', thread_id: 'worker', ordinal: 2, status: 'completed', completed_at: '2026-01-01T00:10:00.000Z' }),
+   row({ run_id: 'r-w-cur', thread_id: 'worker', ordinal: 3, status: 'running' }),
+ )
+ data.crossCalls = [
+   row({ thread_id: 'oldLead', tool_name: 'mcp__t3-code__t3_thread_send', target_thread_id: 'worker', updated_at: '2026-01-01T00:04:00.000Z' }),
+   row({ thread_id: 'newLead', tool_name: 'mcp__t3-code__t3_thread_send', target_thread_id: 'worker', updated_at: '2026-01-01T00:12:00.000Z' }),
+ ]
+ const teams = projectT3Teams(data, null)
+ const oldTeam = teams.find(t => t.session.id === 't3:oldLead')!.event.payload.team as TeamSnapshot
+ const newTeam = teams.find(t => t.session.id === 't3:newLead')!.event.payload.team as TeamSnapshot
+ const ownerTeam = teams.find(t => t.session.id === 't3:lead')!.event.payload.team as TeamSnapshot
+ assert.equal(oldTeam.crossLinks, undefined, 'finished superseded caller must retain zero stale crossLinks')
+ assert.equal(newTeam.crossLinks?.length, 1)
+ assert.equal(newTeam.crossLinks?.[0].fromSessionId, 't3:newLead')
+ assert.deepEqual(ownerTeam.crossLinks, newTeam.crossLinks)
+
+ const ruleB = fixture()
+ ruleB.threads.push(
+   { ...ruleB.threads[0], thread_id: 'oldLead', title: 'Old Handoff', created_at: '2026-01-01T00:01:00.000Z', updated_at: '2026-01-01T00:04:00.000Z' },
+   { ...ruleB.threads[0], thread_id: 'newLead', title: 'New Handoff', created_at: '2026-01-01T00:08:00.000Z', updated_at: '2026-01-01T00:12:00.000Z' },
+ )
+ ruleB.runs.push(
+   row({ run_id: 'r-old', thread_id: 'oldLead', ordinal: 1, status: 'completed', completed_at: '2026-01-01T00:04:10.000Z' }),
+   row({ run_id: 'r-new', thread_id: 'newLead', ordinal: 1, status: 'completed', completed_at: '2026-01-01T00:12:10.000Z' }),
+ )
+ ruleB.crossCalls = [
+   row({ thread_id: 'oldLead', tool_name: 'mcp__t3-code__t3_thread_send', target_thread_id: 'worker', updated_at: '2026-01-01T00:04:00.000Z' }),
+   row({ thread_id: 'newLead', tool_name: 'mcp__t3-code__t3_thread_send', target_thread_id: 'worker', updated_at: '2026-01-01T00:12:00.000Z' }),
+ ]
+ const teamsB = projectT3Teams(ruleB, null)
+ assert.equal((teamsB.find(t => t.session.id === 't3:oldLead')!.event.payload.team as TeamSnapshot).crossLinks, undefined)
+ assert.equal((teamsB.find(t => t.session.id === 't3:newLead')!.event.payload.team as TeamSnapshot).crossLinks?.length, 1)
+})
