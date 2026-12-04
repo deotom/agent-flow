@@ -1607,11 +1607,20 @@ function drawOrbStandbyCore(
   baseAlpha: number,
   dpr: number,
   hoverGlow: number,
+  audioBass = 0,
 ): void {
   const breath = live ? Math.sin(T * 0.9) : 0.25
+  const bass = clamp(audioBass, 0, 1)
 
   ctx.globalCompositeOperation = 'lighter'
-  blit(ctx, glowS(STANDBY_PRIMARY, dpr), 0, 0, 52 * (1 + 0.05 * breath), Math.min(1, (0.20 + 0.16 * hoverGlow) * baseAlpha))
+  blit(
+    ctx,
+    glowS(STANDBY_PRIMARY, dpr),
+    0,
+    0,
+    52 * (1 + 0.05 * breath + bass * 0.12),
+    Math.min(1, (0.20 + 0.16 * hoverGlow + bass * 0.14) * baseAlpha),
+  )
 
   // Outer thin aperture ring with 4 cardinal ticks
   ctx.save()
@@ -1645,7 +1654,14 @@ function drawOrbStandbyCore(
   ctx.restore()
 
   // Center resonance seed
-  blit(ctx, pinS(STANDBY_SECONDARY, dpr), 0, 0, 10.5 * (1 + 0.08 * breath), Math.min(1, (0.64 + 0.26 * hoverGlow) * baseAlpha))
+  blit(
+    ctx,
+    pinS(STANDBY_SECONDARY, dpr),
+    0,
+    0,
+    10.5 * (1 + 0.08 * breath + bass * 0.18),
+    Math.min(1, (0.64 + 0.26 * hoverGlow + bass * 0.16) * baseAlpha),
+  )
   ctx.globalCompositeOperation = 'source-over'
   ctx.globalAlpha = Math.min(1, (0.78 + 0.2 * hoverGlow) * baseAlpha)
   ctx.fillStyle = '#efe6d2'
@@ -1847,6 +1863,7 @@ export function drawOrbConstellation(
   leadBursts: readonly OrbLeadBurst[] = [],
   hoverGlow = 0,
   workerBursts: readonly OrbWorkerBurst[] = [],
+  audioBass = 0,
 ): void {
   const focus = hovered ? scene.byId.get(hovered) : undefined
   const live = time !== null
@@ -1862,7 +1879,7 @@ export function drawOrbConstellation(
 
   if (scene.standby) {
     drawOrbShellHalf(ctx, scene, T, live, undefined, baseAlpha, dpr, 'back', hoverGlow)
-    drawOrbStandbyCore(ctx, T, live, baseAlpha, dpr, hoverGlow)
+    drawOrbStandbyCore(ctx, T, live, baseAlpha, dpr, hoverGlow, audioBass)
     drawOrbShellHalf(ctx, scene, T, live, undefined, baseAlpha, dpr, 'front', hoverGlow)
     drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha)
     ctx.restore()

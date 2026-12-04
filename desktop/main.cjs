@@ -60,14 +60,30 @@ function showDesktopNotification(payload, source) {
 const ORB_SCALES = [0.65, 0.8, 1]
 // 60px above the lens holds the lead's latest reply.
 const ORB_BASE = { width: 260, height: 330 }
+const ORB_TASKBAR_SNAP_PX = 14
 const orbSize = () => {
   const scale = ORB_SCALES.includes(settings.orbScale) ? settings.orbScale : 0.8
   return { width: Math.round(ORB_BASE.width * scale), height: Math.round(ORB_BASE.height * scale), scale }
 }
+function snapOrbY(y, height, area) {
+  const clamped = Math.max(area.y, Math.min(Math.round(y), area.y + area.height - height))
+  const bottomY = area.y + area.height - height
+  return bottomY - clamped <= ORB_TASKBAR_SNAP_PX ? bottomY : clamped
+}
+function isOrbDockedBottom() {
+  if (!orbWin || orbWin.isDestroyed()) return false
+  const bounds = orbWin.getBounds()
+  const { width, height } = orbSize()
+  const orbX = orbExpanded ? bounds.x + orbLayout.left : bounds.x
+  const orbY = orbExpanded ? bounds.y + orbLayout.top : bounds.y
+  const area = screen.getDisplayMatching({ x: orbX, y: orbY, width, height }).workArea
+  return Math.abs((orbY + height) - (area.y + area.height)) <= 2
+}
 let worker
 let pendingWorker
 let settings = { alwaysOnTop: true, lastFolder: '', widgetMode: true, runtime: 'auto', dock: 'off', dockWidth: 380,
-  widgetSize: { width: 360, height: 360 }, fullSize: { width: 1120, height: 800 } }
+  widgetSize: { width: 360, height: 360 }, fullSize: { width: 1120, height: 800 }, orbAudioReactive: true }
+let orbDockedBottom = true
 let docking = false
 let state = { folder: '', url: '', busy: false, error: '', sourceStatus: '' }
 let quitting = false
@@ -89,6 +105,15 @@ function trustedOrb(event) {
   return orbWin && event.sender === orbWin.webContents && event.senderFrame === orbWin.webContents.mainFrame
     && event.senderFrame.url === `${state.url}/?orb=1`
 }
+function isTrustedOrbDisplayRequest(request) {
+  if (process.platform !== 'win32') return false
+  if (settings.orbAudioReactive === false) return false
+  if (!orbWin || orbWin.isDestroyed()) return false
+  const frame = request?.frame
+  if (!frame || frame !== orbWin.webContents.mainFrame) return false
+  if (frame.url !== `${state.url}/?orb=1`) return false
+  return Boolean(request.audioRequested)
+}
 
 function settingsPath() { return path.join(app.getPath('userData'), 'desktop-settings.json') }
 function loadSettings() {
@@ -105,6 +130,7 @@ function loadSettings() {
       dockWidth: Number.isInteger(saved.dockWidth) && saved.dockWidth >= 260 && saved.dockWidth <= 1600 ? saved.dockWidth : 380,
       orbPosition: validPosition(saved.orbPosition),
       orbScale: ORB_SCALES.includes(saved.orbScale) ? saved.orbScale : 0.8,
+      orbAudioReactive: typeof saved.orbAudioReactive === 'boolean' ? saved.orbAudioReactive : true,
     }
   } catch { /* First launch or invalid settings: use defaults. */ }
 }
@@ -395,6 +421,9 @@ function closeOrb() {
   if (!orbWin) return
   const closing = orbWin
   orbWin = undefined
+  if (!closing.isDestroyed() && typeof closing.webContents?.session?.setDisplayMediaRequestHandler === 'function') {
+    closing.webContents.session.setDisplayMediaRequestHandler(null)
+  }
   closing.destroy()
   restoreMain()
 }
@@ -420,7 +449,7 @@ function toggleOrb() {
   const saved = settings.orbPosition
   const onScreen = saved && screen.getAllDisplays().some(({ workArea: a }) =>
     saved.x >= a.x && saved.y >= a.y && saved.x + orbSize().width <= a.x + a.width && saved.y + orbSize().height <= a.y + a.height)
-  const position = onScreen ? saved : { x: Math.max(area.x, area.x + area.width - orbSize().width - 24), y: Math.max(area.y, area.y + area.height - orbSize().height - 24) }
+  const position = onScreen ? saved : { x: Math.max(area.x, area.x + area.width - orbSize().width - 24), y: Math.max(area.y, area.y + area.height - orbSize().height) }
   const orb = orbWin = new BrowserWindow({
     ...position, width: orbSize().width, height: orbSize().height, resizable: false, maximizable: false, minimizable: false,
     skipTaskbar: true, hasShadow: false, transparent: true, backgroundColor: '#00000000', frame: false, focusable: true,
@@ -431,13 +460,27 @@ function toggleOrb() {
   orb.setAlwaysOnTop(true, 'floating')
   orb.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   orb.webContents.on('will-navigate', (event, url) => { if (url !== `${state.url}/?orb=1`) event.preventDefault() })
-  orb.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  orb.webContents.session.setPermissionRequestHandler((contents, permission, callback) => {
+    const allowDisplay = permission === 'display-capture'
+      && process.platform === 'win32'
+      && settings.orbAudioReactive !== false
+      && Boolean(orbWin && !orbWin.isDestroyed() && contents === orbWin.webContents)
+    callback(allowDisplay)
+  })
+  if (typeof orb.webContents.session.setDisplayMediaRequestHandler === 'function') {
+    orb.webContents.session.setDisplayMediaRequestHandler((request, callback) => {
+      if (!isTrustedOrbDisplayRequest(request)) { callback({}); return }
+      try { callback({ video: orbWin.webContents.mainFrame, audio: 'loopback' }) }
+      catch { callback({}) }
+    })
+  }
   orb.on('closed', () => {
     if (orbWin !== orb) return
     orbWin = undefined
     restoreMain()
   })
   // The page learns its size and layout once loaded and after every change.
+  orbDockedBottom = isOrbDockedBottom()
   orb.webContents.on('did-finish-load', () => sendOrbLayout(orbExpanded))
   orb.loadURL(`${state.url}/?orb=1`)
   win.hide()
@@ -479,7 +522,23 @@ function setOrbExpanded(value) {
   if (value) orbWin.focus()
 }
 function sendOrbLayout(expanded) {
-  if (orbWin && !orbWin.isDestroyed()) orbWin.webContents.send('orb:layout', { expanded, ...orbLayout, scale: orbSize().scale })
+  if (!orbWin || orbWin.isDestroyed()) return
+  const dockedBottom = isOrbDockedBottom()
+  orbDockedBottom = dockedBottom
+  orbWin.webContents.send('orb:layout', {
+    expanded,
+    ...orbLayout,
+    scale: orbSize().scale,
+    dockedBottom,
+    audioReactive: settings.orbAudioReactive !== false,
+  })
+}
+function setOrbAudioReactive(enabled) {
+  if (typeof enabled !== 'boolean' || enabled === (settings.orbAudioReactive !== false)) return
+  settings.orbAudioReactive = enabled
+  try { saveSettings() } catch (error) { state.error = `Could not remember preferences: ${error.message}` }
+  sendOrbLayout(orbExpanded)
+  publish()
 }
 /** Resize the orb around its centre and remember the choice. */
 function setOrbScale(scale) {
@@ -491,7 +550,7 @@ function setOrbScale(scale) {
   const { width, height } = orbSize()
   const area = screen.getDisplayMatching(before).workArea
   const x = Math.round(Math.max(area.x, Math.min(centre.x - width / 2, area.x + area.width - width)))
-  const y = Math.round(Math.max(area.y, Math.min(centre.y - height / 2, area.y + area.height - height)))
+  const y = snapOrbY(centre.y - height / 2, height, area)
   orbWin.setResizable(true)
   try { orbWin.setBounds({ x, y, width, height }) }
   finally { orbWin.setResizable(false) }
@@ -524,7 +583,7 @@ function reclampWindows() {
       settings.orbPosition = orbAt
       // Re-derive the offsets from the orb's new screen position after moving the panel.
       orbLayout = { ...orbLayout, left: orbAt.x - placed.x, top: orbAt.y - placed.y }
-      window.webContents.send('orb:layout', { expanded: orbExpanded, ...orbLayout })
+      sendOrbLayout(orbExpanded)
       try { saveSettings() } catch { /* Display recovery must still work. */ }
     }
   }
@@ -577,8 +636,12 @@ function registerIPC() {
       const { width, height } = orbWin.getBounds()
       const area = screen.getDisplayMatching({ x: Math.round(value.x), y: Math.round(value.y), width, height }).workArea
       const x = Math.max(area.x, Math.min(Math.round(value.x), area.x + area.width - width))
-      const y = Math.max(area.y, Math.min(Math.round(value.y), area.y + area.height - height))
+      const y = orbExpanded
+        ? Math.max(area.y, Math.min(Math.round(value.y), area.y + area.height - height))
+        : snapOrbY(value.y, height, area)
       orbWin.setPosition(x, y)
+      const nextDocked = isOrbDockedBottom()
+      if (nextDocked !== orbDockedBottom) sendOrbLayout(orbExpanded)
       if (value.done === true) {
         // Remember the orb itself, not the larger expanded window around it.
         settings.orbPosition = { x: x + orbLayout.left, y: y + orbLayout.top }
@@ -591,6 +654,8 @@ function registerIPC() {
       { label: 'Open Agent Flow', click: closeOrb },
       { label: 'Size', submenu: [['Small', 0.65], ['Medium', 0.8], ['Large', 1]].map(([label, scale]) => ({
         label, type: 'radio', checked: orbSize().scale === scale, click: () => setOrbScale(scale) })) },
+      { label: 'Audio reactive', type: 'checkbox', checked: settings.orbAudioReactive !== false,
+        click: () => setOrbAudioReactive(!(settings.orbAudioReactive !== false)) },
       { type: 'separator' },
       { label: 'Quit Agent Flow', click: () => app.quit() },
     ]).popup({ window: orbWin }),

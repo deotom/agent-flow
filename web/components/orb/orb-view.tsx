@@ -19,7 +19,6 @@ import {
   TAU,
   hash01,
   resolveBrand,
-  rgba,
   statusColor,
   type LeadTransition,
   type NeuralStatus,
@@ -33,6 +32,8 @@ import {
   type OrbLeadBurst,
   type OrbWorkerBurst,
 } from './orb-constellation'
+import { startOrbAudioCapture, type OrbAudioController, type OrbAudioStatus } from './orb-audio'
+import { drawOrbPedestal, isPointInOrbPedestal } from './orb-pedestal'
 import { PromptBar } from '@/components/prompt/prompt-bar'
 import { canNotifyDesktop, canSendPrompts, notifyDesktop } from '@/lib/desktop-actions'
 import { collectAttentionAlerts, createAttentionTracker, formatAttentionNotification, readAttentionNotifyEnabled } from '@/lib/attention-notify'
@@ -47,7 +48,15 @@ interface OrbDesktop {
   setExpanded?(value: boolean): void
   onLayout?(callback: (layout: OrbLayout) => void): () => void
 }
-interface OrbLayout { expanded: boolean; left: number; top: number; panel: 'below' | 'above'; scale?: number }
+interface OrbLayout {
+  expanded: boolean
+  left: number
+  top: number
+  panel: 'below' | 'above'
+  scale?: number
+  dockedBottom?: boolean
+  audioReactive?: boolean
+}
 declare global { interface Window { agentFlowOrb?: OrbDesktop } }
 
 export const ORB_SIZE = { width: 260, height: 330 }
@@ -105,11 +114,12 @@ export function orbAnimationDelay(
   pointCount: number,
   standby = false,
   hovered = false,
+  hasAudio = false,
 ): number | null {
   if (health !== 'ok' || hidden) return null
-  if (standby && !hasWorking && !hasBursts) return hovered ? 45 : 110
+  if (standby && !hasWorking && !hasBursts) return hovered || hasAudio ? 45 : 110
   const dense = pointCount > 250
-  return hasWorking || hasBursts ? (dense ? 45 : 33) : (dense ? 90 : 66)
+  return hasWorking || hasBursts ? (dense ? 45 : 33) : hasAudio ? 45 : (dense ? 90 : 66)
 }
 
 /** Hit-test an orb constellation and extract the scoped sessionId + raw agentId. */
@@ -306,10 +316,6 @@ export function collectOrbLifecycleBursts(
   return { nextLeads, nextWorkers, leadBursts, workerBursts }
 }
 
-const CAPTION_TOP = 113
-const CAPTION_HEIGHT = 36
-const CAPTION_WIDTH = 206
-
 function orbAccent(overview: OrbOverview): string {
   if (overview.standby) return '#9cb4a8'
   if (overview.alert === 'waiting') return NEURAL_PALETTE.ask
@@ -317,62 +323,9 @@ function orbAccent(overview: OrbOverview): string {
   return overview.busy ? NEURAL_PALETTE.run : NEURAL_PALETTE.settle
 }
 
-function fitText(ctx: CanvasRenderingContext2D, text: string, width: number) {
-  if (ctx.measureText(text).width <= width) return text
-  const characters = Array.from(text)
-  while (characters.length > 1 && ctx.measureText(`${characters.join('')}…`).width > width) characters.pop()
-  return `${characters.join('')}…`
-}
-
 function contextRemaining(context: { used: number; max: number } | null | undefined) {
   if (!context || !Number.isFinite(context.used) || !Number.isFinite(context.max) || context.max <= 0) return null
   return Math.round(Math.max(0, Math.min(1, 1 - context.used / context.max)) * 100)
-}
-
-function drawCaption(ctx: CanvasRenderingContext2D, overview: OrbOverview, color: string) {
-  let heading: string
-  let detail: string
-  if (overview.standby) {
-    heading = 'All quiet'
-    detail = 'Click to prompt'
-  } else if (overview.teams.length === 1) {
-    heading = overview.teams[0].title || 'Team'
-    detail = overview.alert === 'waiting'
-      ? `${overview.totalNeedsYou} need you`
-      : overview.alert === 'failed'
-      ? `${overview.totalFailed} failed`
-      : overview.line.replace(/^›\s*/, '')
-  } else {
-    const linkedExtra = Math.max(0, overview.teams.length - overview.workingTeams)
-    heading = linkedExtra > 0 && overview.workingTeams > 0
-      ? `${overview.workingTeams} active · +${linkedExtra} linked`
-      : `${overview.teams.length} active teams`
-    detail = overview.alert === 'waiting'
-      ? `${overview.totalNeedsYou} need you`
-      : overview.alert === 'failed'
-      ? `${overview.totalFailed} with failures`
-      : overview.totalWorkingWorkers > 0
-      ? `${overview.totalWorkingWorkers} sub-agents working`
-      : 'Leads working'
-  }
-
-  ctx.save()
-  ctx.fillStyle = 'rgba(12, 14, 13, 0.86)'
-  ctx.strokeStyle = rgba(color, overview.standby ? 0.38 : 0.48)
-  ctx.lineWidth = 1
-  ctx.beginPath()
-  ctx.roundRect(-CAPTION_WIDTH / 2, CAPTION_TOP, CAPTION_WIDTH, CAPTION_HEIGHT, 9)
-  ctx.fill()
-  ctx.stroke()
-  ctx.textAlign = 'center'
-  ctx.textBaseline = 'middle'
-  ctx.font = '700 12px Segoe UI, system-ui, sans-serif'
-  ctx.fillStyle = NEURAL_PALETTE.ivory
-  ctx.fillText(fitText(ctx, heading, CAPTION_WIDTH - 14), 0, CAPTION_TOP + 11)
-  ctx.font = '11px Segoe UI, system-ui, sans-serif'
-  ctx.fillStyle = color
-  ctx.fillText(fitText(ctx, detail, CAPTION_WIDTH - 14), 0, CAPTION_TOP + 25)
-  ctx.restore()
 }
 
 /** Wrap text into at most `lines` lines of `width` px, ending with … when cut. */
@@ -438,9 +391,21 @@ export function OrbView() {
   const interactiveRef = useRef(false)
   const [scale, setScale] = useState(1)
   const scaleRef = useRef(1)
+  const [dockedBottom, setDockedBottom] = useState(true)
+  const dockedBottomRef = useRef(true)
+  const [audioReactive, setAudioReactive] = useState(false)
+  const [audioState, setAudioState] = useState<OrbAudioStatus>('off')
+  const audioControllerRef = useRef<OrbAudioController | null>(null)
   useEffect(() => window.agentFlowOrb?.onLayout?.(next => {
     if (!next.expanded) interactiveRef.current = false
     if (typeof next.scale === 'number' && next.scale > 0) { scaleRef.current = next.scale; setScale(next.scale) }
+    if (typeof next.dockedBottom === 'boolean') {
+      dockedBottomRef.current = next.dockedBottom
+      setDockedBottom(next.dockedBottom)
+    }
+    if (typeof next.audioReactive === 'boolean') {
+      setAudioReactive(next.audioReactive)
+    }
     setLayout(next)
   }), [])
 
@@ -508,6 +473,32 @@ export function OrbView() {
     const notice = formatAttentionNotification(alerts)
     if (notice && canNotifyDesktop()) void notifyDesktop(notice)
   }, [teams, feed.health])
+
+  useEffect(() => {
+    if (!audioReactive || feed.health !== 'ok') {
+      audioControllerRef.current?.stop()
+      audioControllerRef.current = null
+      setAudioState('off')
+      return
+    }
+    const controller = startOrbAudioCapture(status => {
+      setAudioState(status)
+      scheduleRenderRef.current?.()
+    })
+    controller.setPaused(document.hidden)
+    audioControllerRef.current = controller
+    setAudioState(controller.status())
+    const onVis = () => {
+      controller.setPaused(document.hidden)
+      if (!document.hidden) controller.resume()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      document.removeEventListener('visibilitychange', onVis)
+      controller.stop()
+      if (audioControllerRef.current === controller) audioControllerRef.current = null
+    }
+  }, [audioReactive, feed.health])
 
   useEffect(() => {
     const previous = [document.documentElement, document.body].map(({ style }) => {
@@ -614,6 +605,7 @@ export function OrbView() {
           workerBurstsRef.current = []
         }
 
+        const audioFrame = animate && audioControllerRef.current ? audioControllerRef.current.sample(nowMs) : null
         drawOrbConstellation(
           ctx,
           graph,
@@ -625,11 +617,12 @@ export function OrbView() {
           activeBursts,
           hoverGlowRef.current,
           activeWorkerBursts,
+          audioFrame?.active ? audioFrame.bass : 0,
         )
         for (const pt of graph.points) {
           lastPositionsRef.current.set(pt.agent.id, { x: pt.x, y: pt.y })
         }
-        drawCaption(ctx, current, color)
+        drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame)
 
         if (answer) {
           if (answer.text !== replyKey) { replyKey = answer.text; replyAlpha = 0 }
@@ -651,6 +644,7 @@ export function OrbView() {
           graph.points.length,
           graph.standby,
           sphereHoverRef.current,
+          Boolean(audioFrame?.active),
         )
       }
       const nextDelayMs = animDelayMs !== null && replyDelayMs !== null
@@ -684,7 +678,7 @@ export function OrbView() {
       dprMedia?.removeEventListener?.('change', onDprChange)
     }
   }, [])
-  useEffect(() => { scheduleRenderRef.current?.() }, [overview, scene, feed.health, reply, scale])
+  useEffect(() => { scheduleRenderRef.current?.() }, [overview, scene, feed.health, reply, scale, dockedBottom])
 
   useEffect(() => {
     const desktop = window.agentFlowOrb
@@ -697,7 +691,7 @@ export function OrbView() {
       if (!rect) return false
       const x = (event.clientX - rect.left) / scaleRef.current, y = (event.clientY - rect.top) / scaleRef.current
       const dx = x - CENTER.x, dy = y - CENTER.y
-      const onLabel = Math.abs(dx) <= CAPTION_WIDTH / 2 && dy >= CAPTION_TOP && dy <= CAPTION_TOP + CAPTION_HEIGHT
+      const onLabel = isPointInOrbPedestal(dx, dy, dockedBottomRef.current)
       const onReply = Boolean(latest.current.reply) && y < REPLY_SPACE + 4 && Math.abs(dx) < 124
       const wasHovered = replyHover.current
       replyHover.current = onReply
@@ -752,6 +746,7 @@ export function OrbView() {
     }
     const down = (event: PointerEvent) => {
       if (event.button !== 0 || !over(event)) return
+      audioControllerRef.current?.resume()
       drag = { x: event.screenX, y: event.screenY, left: window.screenX, top: window.screenY, moved: false }
       ;(event.target as Element).setPointerCapture?.(event.pointerId)
     }
@@ -863,6 +858,9 @@ export function OrbView() {
   return (
     <div style={{ position: 'relative', width: '100%', height: '100vh', background: 'transparent' }}>
       <canvas ref={canvas} aria-label={ariaLabel}
+        data-docked-bottom={String(dockedBottom)}
+        data-audio-reactive={String(audioReactive)}
+        data-audio-state={audioState}
         style={{ position: place ? 'absolute' : 'relative', left: place?.left ?? 0, top: place?.top ?? 0,
           width: ORB_SIZE.width * scale, height: ORB_SIZE.height * scale, display: 'block', cursor: 'grab', background: 'transparent' }} />
       {open && (

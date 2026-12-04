@@ -110,9 +110,36 @@ test('orb preload exposes prompt invokes and fire-and-forget window actions in t
     ['orb:set-interactive', true], ['orb:move-to', { x: 10, y: 20, done: true }], ['orb:open-full'], ['orb:open-full', { sessionId: 't3:s1', agentId: 'w1' }], ['orb:menu'],
     ['orb:set-expanded', true], ['orb:t3-send', { message: 'hi' }], ['orb:t3-start', { message: 'new' }], ['orb:open-project', { root: 'project' }], ['orb:notify', { title: 'T', body: 'B' }],
   ])
+
+  // Verify buffered orb:layout replay when layout arrives before onLayout subscription.
+  const layoutListeners = new Set()
+  let bufferedApi
+  vm.runInNewContext(source, {
+    process: { isMainFrame: true },
+    require: () => ({
+      contextBridge: { exposeInMainWorld(_name, value) { bufferedApi = value } },
+      ipcRenderer: {
+        send() {},
+        invoke: async () => null,
+        on: (ch, fn) => { if (ch === 'orb:layout') layoutListeners.add(fn) },
+        removeListener: (ch, fn) => { if (ch === 'orb:layout') layoutListeners.delete(fn) },
+      },
+    }),
+  })
+  const initialLayout = { expanded: false, left: 0, top: 0, panel: 'below', scale: 0.8, dockedBottom: true, audioReactive: true }
+  for (const fn of layoutListeners) fn({}, initialLayout)
+  const received = []
+  const offLayout = bufferedApi.onLayout(val => received.push(val))
+  assert.deepEqual(received, [initialLayout])
+  const nextLayout = { ...initialLayout, dockedBottom: false }
+  for (const fn of layoutListeners) fn({}, nextLayout)
+  assert.deepEqual(received, [initialLayout, nextLayout])
+  offLayout()
+  for (const fn of layoutListeners) fn({}, { ...initialLayout, audioReactive: false })
+  assert.equal(received.length, 2)
 })
 
-test('orb settings accept bounded integer coordinates and never restore open mode', t => {
+test('orb settings accept bounded integer coordinates, persist orbAudioReactive, and never restore open mode', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-orb-settings-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const context = vm.createContext({
@@ -121,11 +148,17 @@ test('orb settings accept bounded integer coordinates and never restore open mod
     __dirname: path.resolve(__dirname, '..'), process,
   })
   vm.runInContext(fs.readFileSync(path.resolve(__dirname, '../main.cjs'), 'utf8'), context)
+  assert.equal(vm.runInContext('snapshot().orbAudioReactive', context), true)
   for (const position of [{ x: -100000, y: 100000 }, { x: 0, y: 42 }]) {
-    fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbPosition: position, orbOpen: true }))
+    fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbPosition: position, orbOpen: true, orbAudioReactive: false }))
     const state = vm.runInContext('loadSettings(); snapshot()', context)
     assert.deepEqual({ ...state.orbPosition }, position)
     assert.equal(state.orbOpen, false)
+    assert.equal(state.orbAudioReactive, false)
+  }
+  for (const invalidBool of ['yes', 1, null]) {
+    fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbAudioReactive: invalidBool }))
+    assert.equal(vm.runInContext('loadSettings(); snapshot().orbAudioReactive', context), true)
   }
   for (const position of [null, { x: 100001, y: 0 }, { x: 0, y: -100001 }, { x: 1.5, y: 0 }, { x: '1', y: 0 }, { x: 1 }]) {
     fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbPosition: position }))
@@ -168,7 +201,11 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
       this.sent = []
       this.webContents = Object.assign(new EventEmitter(), {
         mainFrame: { url: pathToFileURL(path.resolve(__dirname, '../shell.html')).href },
-        send: (channel, value) => this.sent.push([channel, value]), setWindowOpenHandler: handler => { this.openHandler = handler }, session: { setPermissionRequestHandler: handler => { this.permissionHandler = handler } },
+        send: (channel, value) => this.sent.push([channel, value]), setWindowOpenHandler: handler => { this.openHandler = handler },
+        session: {
+          setPermissionRequestHandler: handler => { this.permissionHandler = handler },
+          setDisplayMediaRequestHandler: handler => { this.displayMediaHandler = handler },
+        },
       })
     }
     hookWindowMessage(id, callback) { this.hooks ??= new Map(); this.hooks.set(id, callback) }
@@ -362,7 +399,11 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   assert.equal(orb.level, 'floating')
   assert.equal(orb.ignoreMouse, true)
   assert.equal(orb.forward, true)
-  assert.deepEqual(orb.getPosition(), [1636, 726])
+  assert.deepEqual(orb.getPosition(), [1636, 750])
+  orb.webContents.emit('did-finish-load')
+  const firstLayout = orb.sent.findLast(([ch]) => ch === 'orb:layout')[1]
+  assert.equal(firstLayout.dockedBottom, true)
+  assert.equal(firstLayout.audioReactive, true)
   assert.equal(window.hidden, true)
   assert.deepEqual(edge.calls.at(-1), ['off'])
   const releasedCalls = edge.calls.length
@@ -381,7 +422,7 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
     sendOrb(orb, key, payload, window.webContents)
   }
   assert.equal(orb.ignoreMouse, true)
-  assert.deepEqual(orb.getPosition(), [1636, 726])
+  assert.deepEqual(orb.getPosition(), [1636, 750])
   assert.equal(menus.length, 0)
   assert.equal(orb.destroyed, undefined)
   for (const key of ['t3-send', 't3-start', 'open-project']) {
@@ -468,7 +509,7 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   assert.deepEqual(orb.getPosition(), [121, 30])
   sendOrb(orb, 'menu')
   assert.equal(menus[0].window, orb)
-  assert.deepEqual(Array.from(menus[0].template, item => item.label || item.type), ['Open Agent Flow', 'Size', 'separator', 'Quit Agent Flow'])
+  assert.deepEqual(Array.from(menus[0].template, item => item.label || item.type), ['Open Agent Flow', 'Size', 'Audio reactive', 'separator', 'Quit Agent Flow'])
   sendOrb(orb, 'open-full')
   assert.equal(orb.destroyed, true)
   assert.equal(invoke('state').orbOpen, false)
@@ -610,6 +651,55 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   assert.equal(window.hidden, false)
   assert.equal(focusCount(), sentBeforeInvalidOpenFull, 'Malformed orb open-full payload must only restore window without focusing')
 
+  invoke('toggle-orb')
+  orb = windows.at(-1)
+  orb.webContents.emit('did-finish-load')
+  // Magnetic taskbar snap (Small size: 169x215, bottom flush y = 1080 - 215 = 865).
+  sendOrb(orb, 'move-to', { x: 1600, y: 855 })
+  assert.deepEqual(orb.getPosition(), [1600, 865], 'Dragging within 14px snaps flush to taskbar bottom')
+  assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].dockedBottom, true)
+  sendOrb(orb, 'move-to', { x: 1600, y: 820, done: true })
+  assert.deepEqual(orb.getPosition(), [1600, 820], 'Dragging past snap threshold floats freely')
+  assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].dockedBottom, false)
+  sendOrb(orb, 'move-to', { x: 1600, y: 858, done: true })
+  assert.deepEqual(orb.getPosition(), [1600, 865], 'Returning within 14px snaps flush again')
+  assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].dockedBottom, true)
+
+  // Audio reactive toggle in right-click menu + trust-isolated loopback display handler.
+  sendOrb(orb, 'menu')
+  const audioItem = menus.at(-1).template.find(item => item.label === 'Audio reactive')
+  assert.equal(audioItem.type, 'checkbox')
+  assert.equal(audioItem.checked, true)
+  const askDisplay = req => {
+    let out
+    orb.displayMediaHandler(req, res => { out = { ...res } })
+    return out
+  }
+  const grantedDisplay = askDisplay({ frame: orb.webContents.mainFrame, audioRequested: true })
+  assert.equal(grantedDisplay.video, orb.webContents.mainFrame)
+  assert.equal(grantedDisplay.audio, 'loopback')
+  assert.deepEqual(askDisplay({ frame: window.webContents.mainFrame, audioRequested: true }), {})
+  assert.deepEqual(askDisplay({ frame: { url: orb.url }, audioRequested: true }), {})
+  assert.deepEqual(askDisplay({ frame: orb.webContents.mainFrame, audioRequested: false }), {})
+  orb.permissionHandler(orb.webContents, 'display-capture', allowed => assert.equal(allowed, true))
+  orb.permissionHandler(window.webContents, 'display-capture', allowed => assert.equal(allowed, false))
+  orb.permissionHandler(orb.webContents, 'camera', allowed => assert.equal(allowed, false))
+
+  audioItem.click()
+  assert.equal(invoke('state').orbAudioReactive, false)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'desktop-settings.json'), 'utf8')).orbAudioReactive, false)
+  assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].audioReactive, false)
+  assert.deepEqual(askDisplay({ frame: orb.webContents.mainFrame, audioRequested: true }), {})
+  orb.permissionHandler(orb.webContents, 'display-capture', allowed => assert.equal(allowed, false))
+
+  sendOrb(orb, 'menu')
+  menus.at(-1).template.find(item => item.label === 'Audio reactive').click()
+  assert.equal(invoke('state').orbAudioReactive, true)
+  assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].audioReactive, true)
+
+  const closedOrb = orb
+  invoke('toggle-orb')
+  assert.equal(closedOrb.displayMediaHandler, null, 'Closing orb clears display media handler')
   invoke('toggle-orb')
   orb = windows.at(-1)
 
