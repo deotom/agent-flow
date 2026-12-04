@@ -310,8 +310,8 @@ export function layoutOrbConstellation(
     return point
   })
 
-  // Partition sub-agents cleanly: only active, waiting, returning, unacked-failed, cross-linked workers
-  // (plus their active ancestor chain) fly 3D tilted orbits; rest form the 3D Fibonacci Neural Shell
+  // Partition sub-agents cleanly: only active, waiting, returning, cross-linked workers
+  // (plus their active ancestor chain) fly 3D tilted orbits; failed/settled leaf workers fold onto the 3D Fibonacci Neural Shell
   const crossLinkedIds = new Set<string>()
   for (const cl of crossLinks) {
     crossLinkedIds.add(cl.fromId)
@@ -319,13 +319,11 @@ export function layoutOrbConstellation(
   }
 
   const workerById = new Map(allWorkers.map(w => [w.id, w]))
-  const isUnackedFailed = (w: OrbGraphAgent) => w.unackedFailure ?? (w.status === 'failed')
   const isDirectActiveWorker = (w: OrbGraphAgent) =>
     isWorking(w.status)
     || w.status === 'waiting_approval'
     || w.status === 'waiting_input'
     || w.returning === true
-    || isUnackedFailed(w)
     || crossLinkedIds.has(w.id)
 
   const orbitCandidateIds = new Set<string>()
@@ -344,7 +342,6 @@ export function layoutOrbConstellation(
     if (w.status === 'waiting_approval' || w.status === 'waiting_input') return 6
     if (isWorking(w.status)) return 5
     if (w.returning === true) return 4
-    if (isUnackedFailed(w)) return 3
     if (crossLinkedIds.has(w.id)) return 2
     return 1
   }

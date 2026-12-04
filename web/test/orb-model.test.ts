@@ -240,27 +240,57 @@ describe('orbOverview multi-team constellation', () => {
     assert.equal(overview.totalTeams, 2)
   })
 
-  it('keeps idle-lead teams out of standby while an unacknowledged failed or waiting worker exists', () => {
+  it('matches Graph Live and Board Live filtering: excludes idle failed teams and stale crossLinks while keeping waiting or returning workers', () => {
     const idleOld = team([lead({ status: 'idle' })], [], { sessionId: 't3:idle', title: 'Old Idle', active: false, updatedAt: 5 })
     const failTeam = team(
       [lead({ status: 'idle' }), agent('w-fail', { status: 'failed' })],
       [task('w-fail', { status: 'failed', delivery: 'none' })],
       { sessionId: 't3:fail', title: 'Failed Team', active: false, updatedAt: 10 },
     )
+    const staleLinked = team(
+      [lead({ status: 'idle' }), agent('w-done', { status: 'done' })],
+      [task('w-done', { delivery: 'received' })],
+      {
+        sessionId: 't3:stale',
+        title: 'Stale Link',
+        active: false,
+        updatedAt: 11,
+        crossLinks: [{ fromSessionId: 't3:wait', fromAgentId: 'lead', toSessionId: 't3:stale', toAgentId: 'w-done', kind: 'send', updatedAt: 11 }],
+      },
+    )
     const waitTeam = team(
       [lead({ status: 'idle' }), agent('w-wait', { status: 'waiting_approval' })],
       [],
       { sessionId: 't3:wait', title: 'Wait Team', active: false, updatedAt: 12 },
     )
-    const over = orbOverview({ 't3:idle': idleOld, 't3:fail': failTeam, 't3:wait': waitTeam }, null)
+    const returningTeam = team(
+      [lead({ status: 'idle' }), agent('w-ret', { status: 'done' })],
+      [task('w-ret', { status: 'done', delivery: 'delivered' })],
+      { sessionId: 't3:ret', title: 'Returning Team', active: false, updatedAt: 14 },
+    )
+    const allSnaps = {
+      't3:idle': idleOld,
+      't3:fail': failTeam,
+      't3:stale': staleLinked,
+      't3:wait': waitTeam,
+      't3:ret': returningTeam,
+    }
+    const over = orbOverview(allSnaps, null)
     assert.equal(over.standby, false)
-    assert.deepEqual(over.teams.map(t => t.sessionId), ['t3:wait', 't3:fail'])
-    const graph = buildOrbGraph({ 't3:idle': idleOld, 't3:fail': failTeam, 't3:wait': waitTeam })!
+    assert.deepEqual(over.teams.map(t => t.sessionId), ['t3:wait', 't3:ret'])
+    const graph = buildOrbGraph(allSnaps)!
     assert.equal(graph.standby, false)
     assert.deepEqual(
       graph.agents.filter(a => a.role === 'lead').map(a => a.sessionId),
-      ['t3:fail', 't3:wait'],
+      ['t3:ret', 't3:wait'],
     )
+
+    const standbyOver = orbOverview({ 't3:idle': idleOld, 't3:fail': failTeam }, null)
+    assert.equal(standbyOver.standby, true)
+    assert.equal(standbyOver.teams.length, 0)
+    const standbyGraph = buildOrbGraph({ 't3:idle': idleOld, 't3:fail': failTeam })!
+    assert.equal(standbyGraph.standby, true)
+    assert.deepEqual(standbyGraph.agents, [])
   })
 
   it('mirrors single-team orbSummary when one team is present', () => {
@@ -334,6 +364,7 @@ describe('the unified Orb graph', () => {
     const orbDiffY = Math.abs(o0.orbitIncY - o1.orbitIncY)
     assert.ok(Math.min(orbDiffY, Math.PI - orbDiffY) >= 0.8, '2 active Orb sub-agents must separate orbital roll angles')
     assert.equal(workerPoint.kind, 'shell')
+    assert.equal(scene.byId.get('t3:a\0a-fail')?.kind, 'shell', 'failed leaf workers must fold onto the 3D shell like Graph Live')
     assert.ok(Math.hypot(workerPoint.ux, workerPoint.uy, workerPoint.uz) > 0.7)
     assert.ok(scene.orbitWorkers.every(w => Math.hypot(leadPoint.x, leadPoint.y) < Math.hypot(w.x, w.y)))
     assert.ok(Math.hypot(leadPoint.x, leadPoint.y) < Math.hypot(runnerPoint.x, runnerPoint.y))
@@ -364,11 +395,11 @@ describe('the unified Orb graph', () => {
     assert.equal(runnerPoint.x, runnerPoint.homeX)
 
     // Front-first 3D hit priority when two orbit workers overlap in 2D
-    const backOrb = scene.orbitWorkers[0]
-    const frontOrb = scene.orbitWorkers[1]
+    const backOrb = twoOrbScene.orbitWorkers[0]
+    const frontOrb = twoOrbScene.orbitWorkers[1]
     backOrb.x = 40; backOrb.y = -40; backOrb.z = -0.8; backOrb.orbitScale = 0.72
     frontOrb.x = 41; frontOrb.y = -40; frontOrb.z = 0.85; frontOrb.orbitScale = 1.18
-    assert.equal(hitOrbConstellation(scene, 40.5, -40)?.id, frontOrb.agent.id)
+    assert.equal(hitOrbConstellation(twoOrbScene, 40.5, -40)?.id, frontOrb.agent.id)
 
     // Draw constellation on mock canvas and enforce 0 live gradients and 0 shadowBlur
     let liveGradients = 0

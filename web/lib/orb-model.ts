@@ -112,8 +112,7 @@ function selectActiveOrbSessions(snapshots: Record<string, TeamSnapshot>) {
       if (lead && agent.id === lead.id) continue
       const delivery = latestTasks.get(agent.id)?.delivery
       const returning = agent.status === 'done' && delivery === 'delivered'
-      const unackedFailure = agent.status === 'failed' && delivery !== 'received' && delivery !== 'delivered'
-      if (isWorking(agent.status) || isWaitingStatus(agent.status) || returning || unackedFailure) {
+      if (isWorking(agent.status) || isWaitingStatus(agent.status) || returning) {
         workerActive = true
         break
       }
@@ -122,13 +121,14 @@ function selectActiveOrbSessions(snapshots: Record<string, TeamSnapshot>) {
   }
 
   const linkedPartnerIds = new Set<string>()
-  for (const snap of list) {
-    for (const link of snap.crossLinks ?? []) {
+  for (const sid of directActiveIds) {
+    const snap = snapshots[sid]
+    for (const link of snap?.crossLinks ?? []) {
       if (link.fromSessionId === link.toSessionId) continue
-      if (directActiveIds.has(link.fromSessionId) && snapshots[link.toSessionId]) {
+      if (link.fromSessionId === sid && snapshots[link.toSessionId]) {
         linkedPartnerIds.add(link.toSessionId)
       }
-      if (directActiveIds.has(link.toSessionId) && link.kind !== 'read' && snapshots[link.fromSessionId]) {
+      if (link.toSessionId === sid && link.kind !== 'read' && snapshots[link.fromSessionId]) {
         linkedPartnerIds.add(link.fromSessionId)
       }
     }
@@ -326,7 +326,6 @@ export interface OrbGraphAgent extends TeamAgentRow {
   sessionId: string
   teamTitle: string
   returning?: boolean
-  unackedFailure?: boolean
 }
 
 export interface OrbGraphCrossLink {
@@ -335,7 +334,7 @@ export interface OrbGraphCrossLink {
   kind: TeamCrossLink['kind']
 }
 
-/** Keep only active/attention teams and their cross-linked partners, or return standby when all are idle. */
+/** Keep only live/waiting/returning teams and their cross-linked partners (matching Graph Live / Board Live), or return standby when all are idle. */
 export function buildOrbGraph(
   snapshots: Record<string, TeamSnapshot>,
 ): { agents: OrbGraphAgent[]; crossLinks: OrbGraphCrossLink[]; standby: boolean } | null {
@@ -370,7 +369,6 @@ export function buildOrbGraph(
       const id = scopedId(agent.id)
       const delivery = latestTasks.get(agent.id)?.delivery
       const returning = !isLead && agent.status === 'done' && delivery === 'delivered'
-      const unackedFailure = !isLead && agent.status === 'failed' && delivery !== 'received' && delivery !== 'delivered'
       agentIds.add(id)
       agents.push({
         ...agent,
@@ -380,7 +378,6 @@ export function buildOrbGraph(
         sessionId: snapshot.sessionId,
         teamTitle: snapshot.title,
         returning,
-        unackedFailure,
       })
     }
   }
