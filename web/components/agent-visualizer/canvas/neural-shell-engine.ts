@@ -86,5 +86,6 @@ export {
   stepLiveCosmos,
   paintLiveCosmosBackdrop,
   renderLiveCosmosFrame,
+  renderLiveStandbyFrame,
   hitLiveCosmos,
 } from './neural-shell/multi-session'

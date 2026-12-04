@@ -99,6 +99,7 @@ test('orb preload exposes prompt invokes and fire-and-forget window actions in t
   api.setInteractive(true)
   api.moveTo({ x: 10, y: 20, done: true })
   api.openFull()
+  api.openFull({ sessionId: 't3:s1', agentId: 'w1' })
   api.menu()
   api.setExpanded(true)
   assert.equal(await api.t3Send({ message: 'hi' }), 'result')
@@ -106,7 +107,7 @@ test('orb preload exposes prompt invokes and fire-and-forget window actions in t
   assert.equal(await api.openProject({ root: 'project' }), 'result')
   assert.equal(await api.notify({ title: 'T', body: 'B' }), 'result')
   assert.deepEqual(calls, [
-    ['orb:set-interactive', true], ['orb:move-to', { x: 10, y: 20, done: true }], ['orb:open-full'], ['orb:menu'],
+    ['orb:set-interactive', true], ['orb:move-to', { x: 10, y: 20, done: true }], ['orb:open-full'], ['orb:open-full', { sessionId: 't3:s1', agentId: 'w1' }], ['orb:menu'],
     ['orb:set-expanded', true], ['orb:t3-send', { message: 'hi' }], ['orb:t3-start', { message: 'new' }], ['orb:open-project', { root: 'project' }], ['orb:notify', { title: 'T', body: 'B' }],
   ])
 })
@@ -589,6 +590,26 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   window.minimize(); window.focused = false; now += 2000
   assert.equal((await invoke('notify', { title: 'Input needed', body: 'Worker · Team', tag: 'm3' })).shown, false)
   notificationSupported = true
+  invoke('toggle-orb')
+  orb = windows.at(-1)
+  const focusCount = () => window.sent.filter(([channel]) => channel === 'desktop:focus-agent').length
+  const sentBeforeOpenFull = focusCount()
+  sendOrb(orb, 'open-full', { sessionId: '  t3:1 ', agentId: 'w2' })
+  assert.equal(orb.destroyed, true)
+  assert.equal(window.hidden, false)
+  assert.equal(window.focused, true)
+  assert.equal(window.sent.at(-1)[0], 'desktop:focus-agent')
+  assert.deepEqual({ ...window.sent.at(-1)[1] }, { sessionId: 't3:1', agentId: 'w2' })
+  assert.equal(focusCount(), sentBeforeOpenFull + 1)
+
+  invoke('toggle-orb')
+  orb = windows.at(-1)
+  const sentBeforeInvalidOpenFull = focusCount()
+  sendOrb(orb, 'open-full', { sessionId: '   ', agentId: 'w2' })
+  assert.equal(orb.destroyed, true)
+  assert.equal(window.hidden, false)
+  assert.equal(focusCount(), sentBeforeInvalidOpenFull, 'Malformed orb open-full payload must only restore window without focusing')
+
   invoke('toggle-orb')
   orb = windows.at(-1)
 

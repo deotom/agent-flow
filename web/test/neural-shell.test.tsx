@@ -26,6 +26,7 @@ import {
   paintLiveCosmosBackdrop,
   paintNeuralBackdrop,
   renderLiveCosmosFrame,
+  renderLiveStandbyFrame,
   renderNeuralFrame,
   renderOverviewFrame,
   resolveBrand,
@@ -500,7 +501,7 @@ describe('neural-shell-engine', () => {
         }
       }
 
-      // All-idle fallback shows latest idle team cleanly at 0 FPS.
+      // All-idle Live enters Standby without showing old idle teams and renders static Dormant Resonance Sphere at 0 FPS.
       const idleOnly = buildLiveCosmos(
         [sessions[0], sessions[5]],
         allSnaps,
@@ -509,10 +510,16 @@ describe('neural-shell-engine', () => {
         1.0,
         true,
       )
-      assert.equal(idleOnly.systems.length, 1)
+      assert.equal(idleOnly.systems.length, 0)
       assert.equal(idleOnly.isFallbackIdle, true)
       assert.equal(idleOnly.hasMotion, false)
       assert.equal(neuralMotionInterval(idleOnly.hasMotion, { visible: true, live: true, mode: 'full' }), null)
+      const standbyRec: CanvasRecorder = { gradients: 0, maxShadowBlur: 0, texts: [], draws: 0 }
+      const standbyCtx = createMockCanvasContext(standbyRec)
+      renderLiveStandbyFrame(standbyCtx, { width: 900, height: 600 }, 2)
+      assert.equal(standbyRec.gradients, 0)
+      assert.equal(standbyRec.maxShadowBlur, 0)
+      assert.ok(standbyRec.draws > 0)
 
       // Per-system hover braking & Live cosmos rendering / hit-testing invariants.
       for (let i = 0; i < 8; i++) stepLiveCosmos(cosmos2, 0.05, 'full', null, null)
@@ -824,6 +831,57 @@ describe('NeuralShellGraph SSR & CSS guards', () => {
     assert.match(focusBoardHtml, /class="af-ns-board-btn"[^>]*>Board ↗<\/button>/)
     assert.match(focusBoardHtml, /aria-pressed="true"[^>]*>Focus<\/button>/)
     assert.match(focusBoardHtml, /aria-pressed="false"[^>]*>Live<\/button>/)
+
+    const relayLink = { fromSessionId: 't3:lead-only', fromAgentId: 'lead', toSessionId: 't3:s2', toAgentId: 'd-2', kind: 'send' as const, updatedAt: 42 }
+    const linkedSnap = {
+      ...soloSettledLeadSnap,
+      crossLinks: [relayLink],
+    }
+    const partnerIdleSnap = makeTeam(
+      [makeLead({ status: 'idle' }), makeAgent('d-2', { status: 'done' })],
+      [makeTask('d-2', { delivery: 'received' })],
+      't3:s2',
+      'Linked Origin',
+    )
+    const linkedHtml = renderToStaticMarkup(
+      <NeuralShellGraph
+        sessions={[
+          { id: 't3:lead-only', label: 'Lead Only Team', status: 'active', startTime: 3, lastActivityTime: 20 },
+          sessions[1],
+        ]}
+        selectedSessionId="t3:lead-only"
+        onSelectSession={() => {}}
+        teamSnapshots={{ 't3:lead-only': linkedSnap, 't3:s2': partnerIdleSnap }}
+        live
+        visible
+        animationMode="full"
+        selectedAgentId={null}
+        onSelect={() => {}}
+      />,
+    )
+    assert.match(linkedHtml, /Live · 1 Working/)
+    assert.match(linkedHtml, /\+1 linked/)
+
+    const allIdleHtml = renderToStaticMarkup(
+      <NeuralShellGraph
+        sessions={sessions}
+        selectedSessionId="t3:s2"
+        onSelectSession={() => {}}
+        teamSnapshots={{
+          't3:s1': makeTeam([makeLead({ status: 'idle' })], [], 't3:s1', 'Idle One'),
+          't3:s2': partnerIdleSnap,
+        }}
+        live
+        visible
+        animationMode="full"
+        selectedAgentId={null}
+        onSelect={() => {}}
+      />,
+    )
+    assert.match(allIdleHtml, /Live · Standby/)
+    assert.match(allIdleHtml, /all quiet · standby/)
+    assert.match(allIdleHtml, /class="af-ns-standby"/)
+    assert.match(allIdleHtml, /Latest \(Focus\)/)
   })
 
   it('assigns varied 3D orbital planes & mixed directions, prefers foreground nodes on hit, and renders cross-session relays', () => {

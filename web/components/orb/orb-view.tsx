@@ -24,7 +24,15 @@ import {
   type LeadTransition,
   type NeuralStatus,
 } from '../agent-visualizer/canvas/neural-shell/types'
-import { ORB_RADIUS, drawOrbConstellation, hitOrbConstellation, layoutOrbConstellation, type OrbLeadBurst, type OrbWorkerBurst } from './orb-constellation'
+import {
+  ORB_RADIUS,
+  drawOrbConstellation,
+  hitOrbConstellation,
+  layoutOrbConstellation,
+  type OrbConstellationScene,
+  type OrbLeadBurst,
+  type OrbWorkerBurst,
+} from './orb-constellation'
 import { PromptBar } from '@/components/prompt/prompt-bar'
 import { canNotifyDesktop, canSendPrompts, notifyDesktop } from '@/lib/desktop-actions'
 import { collectAttentionAlerts, createAttentionTracker, formatAttentionNotification, readAttentionNotifyEnabled } from '@/lib/attention-notify'
@@ -33,7 +41,7 @@ import { modelChoices } from '@/lib/prompt-model'
 interface OrbDesktop {
   setInteractive(value: boolean): void
   moveTo(position: { x: number; y: number; done?: boolean }): void
-  openFull(): void
+  openFull(target?: { sessionId: string; agentId: string }): void
   menu(): void
   notify?(payload: unknown): Promise<unknown>
   setExpanded?(value: boolean): void
@@ -95,10 +103,27 @@ export function orbAnimationDelay(
   hasWorking: boolean,
   hasBursts: boolean,
   pointCount: number,
+  standby = false,
+  hovered = false,
 ): number | null {
   if (health !== 'ok' || hidden) return null
+  if (standby && !hasWorking && !hasBursts) return hovered ? 45 : 110
   const dense = pointCount > 250
   return hasWorking || hasBursts ? (dense ? 45 : 33) : (dense ? 90 : 66)
+}
+
+/** Hit-test an orb constellation and extract the scoped sessionId + raw agentId. */
+export function resolveOrbHitTarget(
+  scene: OrbConstellationScene | null,
+  x: number,
+  y: number,
+): { id: string; sessionId: string; agentId: string } | null {
+  if (!scene) return null
+  const hit = hitOrbConstellation(scene, x, y)
+  if (!hit) return null
+  const prefix = `${hit.sessionId}\0`
+  const agentId = hit.id.startsWith(prefix) ? hit.id.slice(prefix.length) : hit.id
+  return { id: hit.id, sessionId: hit.sessionId, agentId }
 }
 
 export interface OrbAgentLifecycleMeta {
@@ -403,6 +428,8 @@ export function OrbView() {
   const feed = useTeamFeed()
   const canvas = useRef<HTMLCanvasElement>(null)
   const [focusTeam, setFocusTeam] = useState<string | null>(null)
+  const focusTeamRef = useRef<string | null>(null)
+  focusTeamRef.current = focusTeam
   const [expanded, setExpanded] = useState(false)
   const expandedRef = useRef(false)
   const baseTitle = useRef('Agent Flow')
@@ -467,13 +494,13 @@ export function OrbView() {
     for (const key of lastPositionsRef.current.keys()) {
       if (!nextLeads.has(key) && !nextWorkers.has(key)) lastPositionsRef.current.delete(key)
     }
-    if (teams.length || prevLeadStateRef.current) {
+    if (teams.length || prevLeadStateRef.current || feed.hydrated) {
       hydratedRef.current = true
       prevLeadStateRef.current = nextLeads
       prevWorkerStateRef.current = nextWorkers
     }
     if (leadBurstsRef.current.length || workerBurstsRef.current.length) scheduleRenderRef.current?.()
-  }, [teams])
+  }, [teams, feed.hydrated])
 
   useEffect(() => {
     const alerts = collectAttentionAlerts(attentionTracker.current, teams, feed.health === 'ok', Date.now())
@@ -622,6 +649,8 @@ export function OrbView() {
           graph.hasWorking,
           activeBursts.length > 0 || activeWorkerBursts.length > 0,
           graph.points.length,
+          graph.standby,
+          sphereHoverRef.current,
         )
       }
       const nextDelayMs = animDelayMs !== null && replyDelayMs !== null
@@ -675,6 +704,13 @@ export function OrbView() {
       if (onReply !== wasHovered) scheduleRenderRef.current?.()
       return Math.hypot(dx, dy) <= ORB_RADIUS || onLabel || onReply
     }
+    const hitEvent = (event: MouseEvent) => {
+      const rect = canvas.current?.getBoundingClientRect()
+      if (!rect) return null
+      const px = (event.clientX - rect.left) / scaleRef.current - CENTER.x
+      const py = (event.clientY - rect.top) / scaleRef.current - CENTER.y
+      return Math.hypot(px, py) <= ORB_RADIUS ? resolveOrbHitTarget(latest.current.scene, px, py) : null
+    }
     const move = (event: PointerEvent) => {
       if (drag) {
         const dx = event.screenX - drag.x, dy = event.screenY - drag.y
@@ -688,7 +724,9 @@ export function OrbView() {
         const px = (event.clientX - rect.left) / scaleRef.current - CENTER.x
         const py = (event.clientY - rect.top) / scaleRef.current - CENTER.y
         const inSphere = Math.hypot(px, py) <= ORB_RADIUS
+        const prevSphereHover = sphereHoverRef.current
         sphereHoverRef.current = inSphere
+        if (inSphere !== prevSphereHover) scheduleRenderRef.current?.()
         if (inSphere) {
           tiltRef.current.targetY = Math.max(-0.24, Math.min(0.24, (px / ORB_RADIUS) * 0.24))
           tiltRef.current.targetX = Math.max(-0.24, Math.min(0.24, (-py / ORB_RADIUS) * 0.24))
@@ -722,8 +760,20 @@ export function OrbView() {
       drag = null
       if (!current) return
       if (current.moved) { api.moveTo({ x: current.left + event.screenX - current.x, y: current.top + event.screenY - current.y, done: true }); return }
+      const hit = hitEvent(event)
       window.clearTimeout(clickTimer)
-      clickTimer = window.setTimeout(() => setExpanded(value => !value), 260)
+      clickTimer = window.setTimeout(() => {
+        if (hit) {
+          if (expandedRef.current && focusTeamRef.current !== hit.sessionId) {
+            setFocusTeam(hit.sessionId)
+          } else {
+            setFocusTeam(hit.sessionId)
+            setExpanded(value => !value)
+          }
+        } else {
+          setExpanded(value => !value)
+        }
+      }, 260)
     }
     const leave = () => {
       sphereHoverRef.current = false
@@ -741,7 +791,13 @@ export function OrbView() {
       }
       if (!drag && interactiveRef.current && !expandedRef.current) { interactiveRef.current = false; api.setInteractive(false) }
     }
-    const open = (event: MouseEvent) => { if (over(event)) { window.clearTimeout(clickTimer); api.openFull() } }
+    const open = (event: MouseEvent) => {
+      if (!over(event)) return
+      window.clearTimeout(clickTimer)
+      const hit = hitEvent(event)
+      if (hit) api.openFull({ sessionId: hit.sessionId, agentId: hit.agentId })
+      else api.openFull()
+    }
     const menu = (event: MouseEvent) => { if (!over(event)) return; event.preventDefault(); api.menu() }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerdown', down)
@@ -802,6 +858,8 @@ export function OrbView() {
       ? { position: 'absolute', left: panelLeft, top: place.top + ORB_SIZE.height * scale - 6, width: panelWidth }
       : { position: 'absolute', left: panelLeft, bottom: `calc(100% - ${place.top + 18}px)`, width: panelWidth }
     : { width: panelWidth, marginTop: -6 }
+  const focusedSnap = focusTeam ? feed.snapshots[focusTeam] ?? null : null
+  const promptThreadId = focusedSnap?.sessionId ?? snapshot?.sessionId ?? null
   return (
     <div style={{ position: 'relative', width: '100%', height: '100vh', background: 'transparent' }}>
       <canvas ref={canvas} aria-label={ariaLabel}
@@ -809,7 +867,7 @@ export function OrbView() {
           width: ORB_SIZE.width * scale, height: ORB_SIZE.height * scale, display: 'block', cursor: 'grab', background: 'transparent' }} />
       {open && (
         <div style={panelStyle}>
-          <PromptBar compact autoFocus projects={feed.projects} threads={threads} models={models} selectedThreadId={snapshot?.sessionId ?? null}
+          <PromptBar compact autoFocus projects={feed.projects} threads={threads} models={models} selectedThreadId={promptThreadId}
             onClose={() => setExpanded(false)}
             onSent={sessionId => { setFocusTeam(sessionId); window.setTimeout(() => setExpanded(false), 1400) }} />
         </div>

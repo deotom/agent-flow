@@ -9,7 +9,7 @@ if (process.isMainFrame) contextBridge.exposeInMainWorld('agentFlowOrb', {
   setExpanded: value => ipcRenderer.send('orb:set-expanded', value),
   setInteractive: value => ipcRenderer.send('orb:set-interactive', value),
   moveTo: position => ipcRenderer.send('orb:move-to', position),
-  openFull: () => ipcRenderer.send('orb:open-full'),
+  openFull: target => target === undefined ? ipcRenderer.send('orb:open-full') : ipcRenderer.send('orb:open-full', target),
   menu: () => ipcRenderer.send('orb:menu'),
   // Where the orb sits inside the expanded window and whether the panel opens below or above it.
   onLayout: callback => {

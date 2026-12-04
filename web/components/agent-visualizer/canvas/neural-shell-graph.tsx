@@ -31,6 +31,7 @@ import {
   paintLiveCosmosBackdrop,
   paintNeuralBackdrop,
   renderLiveCosmosFrame,
+  renderLiveStandbyFrame,
   renderNeuralFrame,
   renderOverviewFrame,
   statusColor,
@@ -363,9 +364,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
 
       const cosmos = engine.liveCosmos!
       if (!cosmos.systems.length && !cosmos.departing.length) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-        ctx.fillStyle = NEURAL_PALETTE.bgMid
-        ctx.fillRect(0, 0, engine.width, engine.height)
+        renderLiveStandbyFrame(ctx, viewport, dpr)
         if (canvas.dataset.loop !== 'idle') canvas.dataset.loop = 'idle'
         engine.lastTs = 0
         return null
@@ -842,12 +841,31 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
   }
 
   const workingChips = useMemo(() => sessionChips.filter(ch => ch.hasMotion), [sessionChips])
+  const liveLinkedIds = useMemo(() => {
+    const linked = new Set<string>()
+    if (!workingChips.length) return linked
+    const activeIds = new Set(workingChips.map(ch => ch.id))
+    const knownIds = new Set(sessionChips.map(ch => ch.id))
+    for (const ch of workingChips) {
+      const snap = teamSnapshots[ch.id]
+      for (const link of snap?.crossLinks ?? []) {
+        if (link.fromSessionId === link.toSessionId) continue
+        if (link.fromSessionId === ch.id && !activeIds.has(link.toSessionId) && knownIds.has(link.toSessionId)) {
+          linked.add(link.toSessionId)
+        }
+        if (link.toSessionId === ch.id && link.kind !== 'read' && !activeIds.has(link.fromSessionId) && knownIds.has(link.fromSessionId)) {
+          linked.add(link.fromSessionId)
+        }
+      }
+    }
+    return linked
+  }, [workingChips, sessionChips, teamSnapshots])
 
   const statItems = useMemo(() => {
     const items: { key: string; label: string; color: string }[] = []
     if (viewMode === 'live' && sessionChips.length > 1) {
       if (!workingChips.length) {
-        items.push({ key: 'live-idle', label: 'all idle · showing latest', color: NEURAL_PALETTE.muted })
+        items.push({ key: 'live-idle', label: 'all quiet · standby', color: NEURAL_PALETTE.muted })
         return items
       }
       let working = 0, needsYou = 0, returning = 0, failed = 0, settled = 0
@@ -869,6 +887,11 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       if (returning) items.push({ key: 'returning', label: `${returning} returning`, color: NEURAL_PALETTE.sent })
       if (failed) items.push({ key: 'failed', label: `${failed} failed`, color: NEURAL_PALETTE.fail })
       if (settled) items.push({ key: 'settled', label: `${settled} settled`, color: NEURAL_PALETTE.settle })
+      if (liveLinkedIds.size > 0) items.push({
+        key: 'live-linked',
+        label: `+${liveLinkedIds.size} linked`,
+        color: NEURAL_PALETTE.call,
+      })
       if (!items.length) items.push({ key: 'live-fallback', label: `${workingChips.length} active`, color: NEURAL_PALETTE.run })
       return items
     }
@@ -922,7 +945,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
       })
     }
     return items
-  }, [hudModel, sessionChips, viewMode, workingChips])
+  }, [hudModel, sessionChips, viewMode, workingChips, liveLinkedIds])
 
   const tipStyle = useMemo(() => {
     if (!hoveredTipNode || viewMode === 'all') return { display: 'none' } as const
@@ -971,7 +994,7 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
     viewMode === 'live' && sessionChips.length > 1
       ? workingChips.length > 0
         ? `Live · ${workingChips.length} Working`
-        : 'Live · All Idle'
+        : 'Live · Standby'
       : hudModel?.title ?? 'Waiting for team'
 
   return (
@@ -1051,7 +1074,9 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
               <span className="af-ns-chip-dot" style={{ background: workingChips.length ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted }} aria-hidden="true" />
               <span className="af-ns-option-title">Live · Combined Working Leads</span>
               <span className="af-ns-option-meta" style={{ color: workingChips.length ? NEURAL_PALETTE.run : NEURAL_PALETTE.muted }}>
-                {workingChips.length} working
+                {workingChips.length > 0
+                  ? `${workingChips.length} working${liveLinkedIds.size > 0 ? ` · +${liveLinkedIds.size} linked` : ''}`
+                  : 'standby'}
               </span>
             </button>
             {sessionChips.map(chip => {
@@ -1143,6 +1168,36 @@ export function NeuralShellGraph(props: NeuralShellGraphProps) {
             if (!hitNeuralNode(state, wx, wy, engine.pills)) resetCamera()
           }}
         />
+        {viewMode === 'live' && sessionChips.length > 1 && workingChips.length === 0 && (
+          <div className="af-ns-standby" role="status">
+            <div className="af-ns-standby-card">
+              <div className="af-ns-standby-title">All quiet</div>
+              <div className="af-ns-standby-sub">{sessionChips.length} idle teams · live teams appear automatically</div>
+              <div className="af-ns-standby-actions">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const latest = [...sessionChips].sort((a, b) => b.updatedAt - a.updatedAt)[0]
+                    if (latest) onSelectSession(latest.id)
+                    applyViewMode('focus')
+                    resetCamera()
+                  }}
+                >
+                  Latest (Focus)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    applyViewMode('all')
+                    resetCamera()
+                  }}
+                >
+                  All ({sessionChips.length})
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         <div className="af-ns-tip" ref={tipRef} style={tipStyle} role="tooltip">
           {hoveredTipNode && (() => {
             const n = hoveredTipNode.node

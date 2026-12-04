@@ -111,14 +111,15 @@ it('resolves Board Live sessions strictly to active work, preserves stable slot 
  )
  assert.deepEqual(next.entries.map(e => e.session.id), ['sA', 'sD', 'sB'])
 
- // All-idle fallback selects the latest session cleanly.
+ // All-idle Live enters Standby without surfacing old idle team entries.
  const allIdle = resolveBoardLiveSessions(
   [{ id: 'sA', label: 'Alpha', status: 'completed' as const, startTime: 1, lastActivityTime: 10 }, { id: 'sC', label: 'Gamma Idle', status: 'completed' as const, startTime: 2, lastActivityTime: 999 }],
   { sA: { ...snapIdleC, sessionId: 'sA', title: 'Alpha', updatedAt: 10 }, sC: snapIdleC },
  )
  assert.equal(allIdle.isFallbackIdle, true)
  assert.equal(allIdle.liveCount, 0)
- assert.deepEqual(allIdle.entries.map(e => e.session.id), ['sC'])
+ assert.equal(allIdle.linkedCount, 0)
+ assert.equal(allIdle.entries.length, 0)
 })
 
 it('renders Board Live multi-active-session view by default when multiple sessions exist and unifies cross-team attention', () => {
@@ -201,12 +202,41 @@ it('includes cross-linked partners in Board Live, renders collapse toggles & rel
   ]
   const resolved = resolveBoardLiveSessions(sessions, { sOld: oldOwner, sNew: newLead })
   assert.deepEqual(resolved.entries.map(e => e.session.id), ['sOld', 'sNew'])
+  assert.equal(resolved.liveCount, 1)
+  assert.equal(resolved.linkedCount, 1)
 
   const liveHtml = renderToStaticMarkup(
    <TeamWorkspace {...props} sessions={sessions} selectedSessionId="sNew" teamSnapshots={{ sOld: oldOwner, sNew: newLead }} widget pane="board" />,
   )
   assert.match(liveHtml, /class="af-board-team-toggle"[^>]*aria-expanded="true"/)
   assert.match(liveHtml, /class="af-board-relay-badge"[^>]*>⇄ Slice G<\/span>/)
+  assert.match(liveHtml, /\+1 linked/)
+
+  const idleLeadA: TeamSnapshot = {
+   sessionId: 'sA', title: 'Idle One', project: 'AgentFlow', active: false, updatedAt: 10, tasks: [],
+   agents: [{ id: 'lead', parentId: null, role: 'lead', name: 'Lead A', runtime: 'claude', model: null, status: 'idle', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 1, updatedAt: 10, completedAt: null }],
+  }
+  const idleLeadB: TeamSnapshot = {
+   sessionId: 'sB', title: 'Idle Two', project: 'AgentFlow', active: false, updatedAt: 20, tasks: [],
+   agents: [{ id: 'lead', parentId: null, role: 'lead', name: 'Lead B', runtime: 'codex', model: null, status: 'idle', task: null, activities: [], requestKind: null, context: null, toolCallCount: 0, hasThread: true, startedAt: 2, updatedAt: 20, completedAt: null }],
+  }
+  const standbyHtml = renderToStaticMarkup(
+   <TeamWorkspace
+    {...props}
+    sessions={[
+     { id: 'sA', label: 'Idle One', status: 'completed', startTime: 1, lastActivityTime: 10 },
+     { id: 'sB', label: 'Idle Two', status: 'completed', startTime: 2, lastActivityTime: 20 },
+    ]}
+    selectedSessionId="sB"
+    teamSnapshots={{ sA: idleLeadA, sB: idleLeadB }}
+    widget
+    pane="board"
+   />,
+  )
+  assert.match(standbyHtml, /Live · Standby/)
+  assert.match(standbyHtml, /class="af-board-standby"/)
+  assert.match(standbyHtml, /Open latest team/)
+  assert.doesNotMatch(standbyHtml, /data-flow-session=/)
 
   const focusHtml = renderToStaticMarkup(
    <TeamWorkspace {...props} sessions={sessions} selectedSessionId="sNew" teamSnapshots={{ sOld: oldOwner, sNew: newLead }} widget pane="board" liveViewMode="focus" />,

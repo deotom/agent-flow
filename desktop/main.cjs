@@ -169,7 +169,7 @@ async function openFolder(folder, runtime = folderRuntime()) {
     candidate.on('message', message => {
       if (message?.type !== 'source-status' || typeof message.message !== 'string') return
       sourceStatus = message.message
-      if (worker === candidate) { state.sourceStatus = sourceStatus; publish() }
+      if (worker === candidate || pendingWorker === candidate) { state.sourceStatus = sourceStatus; publish() }
     })
     let diagnostics = ''
     candidate.stderr?.on('data', chunk => { diagnostics = (diagnostics + chunk.toString()).slice(-2000) })
@@ -398,6 +398,15 @@ function closeOrb() {
   closing.destroy()
   restoreMain()
 }
+function openFullFromOrb(payload) {
+  closeOrb()
+  const clean = value => typeof value === 'string' ? value.trim().slice(0, 128) : ''
+  const sessionId = clean(payload?.sessionId)
+  const agentId = clean(payload?.agentId)
+  if (sessionId && agentId && win && !win.isDestroyed()) {
+    win.webContents.send('desktop:focus-agent', { sessionId, agentId })
+  }
+}
 function toggleOrb() {
   if (orbWin) { closeOrb(); return snapshot() }
   if (!state.url) {
@@ -577,7 +586,7 @@ function registerIPC() {
         publish()
       }
     },
-    'orb:open-full': closeOrb,
+    'orb:open-full': openFullFromOrb,
     'orb:menu': () => Menu.buildFromTemplate([
       { label: 'Open Agent Flow', click: closeOrb },
       { label: 'Size', submenu: [['Small', 0.65], ['Medium', 0.8], ['Large', 1]].map(([label, scale]) => ({

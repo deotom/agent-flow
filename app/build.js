@@ -16,9 +16,13 @@ const APP_PKG = require(path.join(APP_DIR, 'package.json'))
 
 console.log('Building Agent Flow app...\n')
 
-// 1. Build the webview UI
+// 1. Build the webview UI (main + dedicated lightweight orb entry)
 console.log('[1/2] Building webview...')
 execSync('npx vite build --config vite.config.app.ts', {
+  cwd: path.join(ROOT, 'web'),
+  stdio: 'inherit',
+})
+execSync('npx vite build --config vite.config.orb.ts', {
   cwd: path.join(ROOT, 'web'),
   stdio: 'inherit',
 })

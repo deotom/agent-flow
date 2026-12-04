@@ -8,20 +8,23 @@ import * as path from 'path'
 
 const WEBVIEW_DIR = path.join(__dirname, 'webview')
 
-const HTML_SHELL = `<!DOCTYPE html>
+const renderShellHtml = (jsFile: string, cssFile: string, background: string) => `<!DOCTYPE html>
 <html lang="en" class="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Agent Flow</title>
-  <link rel="stylesheet" href="/index.css">
+  <link rel="stylesheet" href="/${cssFile}">
   <style>html, body { height: 100%; margin: 0; padding: 0; }</style>
 </head>
-<body class="font-sans antialiased" style="background: #0a0a1a;">
+<body class="font-sans antialiased" style="background: ${background};">
   <div id="root" style="height: 100%;"></div>
-  <script src="/index.js"></script>
+  <script src="/${jsFile}"></script>
 </body>
 </html>`
+
+const HTML_SHELL = renderShellHtml('index.js', 'index.css', '#0a0a1a')
+const ORB_HTML_SHELL = renderShellHtml('orb.js', 'orb.css', 'transparent')
 
 const MIME_TYPES: Record<string, string> = {
   '.js': 'application/javascript',
@@ -34,11 +37,14 @@ const MIME_TYPES: Record<string, string> = {
 const IMMUTABLE_EXTENSIONS = new Set(['.webp', '.png', '.svg'])
 
 export function serveStatic(req: http.IncomingMessage, res: http.ServerResponse) {
-  const url = (req.url || '/').split('?')[0]
+  const rawUrl = req.url || '/'
+  const url = rawUrl.split('?')[0]
 
   if (url === '/' || url === '/index.html') {
+    const isOrb = new URL(rawUrl, 'http://127.0.0.1').searchParams.get('orb') === '1'
+    const hasOrbBundle = isOrb && fs.existsSync(path.join(WEBVIEW_DIR, 'orb.js')) && fs.existsSync(path.join(WEBVIEW_DIR, 'orb.css'))
     res.writeHead(200, { 'Content-Type': 'text/html' })
-    res.end(HTML_SHELL)
+    res.end(hasOrbBundle ? ORB_HTML_SHELL : HTML_SHELL)
     return
   }
 

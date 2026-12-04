@@ -9,11 +9,17 @@ interface BuildTarget {
   name: string
   define: Record<string, string>
   externalAssets?: boolean
+  entryFileName?: string
+  cssFileName?: string
+  emptyOutDir?: boolean
 }
 
 export function createBuildConfig(target: BuildTarget): UserConfig {
+  const entryFile = target.entryFileName ?? 'index.js'
+  const cssFile = target.cssFileName ?? 'index.css'
+  const emptyOutDir = target.emptyOutDir ?? true
   const assetFileNames = (info: { names?: string[] }) => {
-    if (info.names?.[0]?.endsWith('.css')) return 'index.css'
+    if (info.names?.[0]?.endsWith('.css')) return cssFile
     return target.externalAssets ? '[name]-[hash][extname]' : '[name].[ext]'
   }
   const externalBuild = target.externalAssets
@@ -26,7 +32,7 @@ export function createBuildConfig(target: BuildTarget): UserConfig {
           output: {
             format: 'iife' as const,
             name: target.name,
-            entryFileNames: 'index.js',
+            entryFileNames: entryFile,
             inlineDynamicImports: true,
             assetFileNames,
           },
@@ -37,12 +43,12 @@ export function createBuildConfig(target: BuildTarget): UserConfig {
           entry: resolve(__dirname, target.entry),
           formats: ['iife' as const],
           name: target.name,
-          fileName: () => 'index',
-          cssFileName: 'index',
+          fileName: () => entryFile.replace(/\.js$/, ''),
+          cssFileName: cssFile.replace(/\.css$/, ''),
         },
         rollupOptions: {
           output: {
-            entryFileNames: 'index.js',
+            entryFileNames: entryFile,
             assetFileNames,
           },
         },
@@ -62,7 +68,7 @@ export function createBuildConfig(target: BuildTarget): UserConfig {
     publicDir: false,
     build: {
       outDir: resolve(__dirname, target.outDir),
-      emptyOutDir: true,
+      emptyOutDir,
       sourcemap: false,
       minify: true,
       ...externalBuild,

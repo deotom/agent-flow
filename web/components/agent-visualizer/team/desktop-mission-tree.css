@@ -299,3 +299,17 @@
 .af-board-live-team[data-collapsed="true"] .af-board-team-head { padding-bottom: 8px; }
 .af-board-alert-team { color: var(--af-muted); font-weight: 500; }
 .af-board-live-scroll [data-flow-node] { scroll-margin: 46px 18px 18px; }
+
+.af-board-standby {
+  max-width: 340px; margin: 28px auto 16px; padding: 16px 18px; border-radius: 10px;
+  background: #171a15; border: 1px solid #2b2f26; text-align: center; box-sizing: border-box;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Leelawadee UI", system-ui, sans-serif;
+}
+.af-board-standby-title { color: #f2ead9; font-size: 13px; font-weight: 600; }
+.af-board-standby-sub { margin: 4px 0 12px; color: #9b9380; font-size: 11.5px; line-height: 1.4; }
+.jv-root button.af-board-standby-btn {
+  padding: 5px 12px; border-radius: 6px; border: 1px solid #3c3a2e;
+  background: #23261e; color: #eebd76; font: 600 11px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.jv-root button.af-board-standby-btn:hover { border-color: rgba(238, 189, 118, .65); background: #2d3025; color: #f7eedb; }

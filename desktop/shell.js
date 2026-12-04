@@ -42,7 +42,7 @@ function render(state) {
   element('open-last').hidden = !state.lastFolder
   element('last-folder').textContent = state.lastFolder
   element('last-folder').title = state.lastFolder
-  element('footer-status').textContent = state.busy ? 'OPENING WORKSPACE…' : allT3 ? 'ALL T3 PROJECTS · READ ONLY' : state.runtime === 't3' ? 'T3 TEAMS · READ ONLY' : state.url ? 'WATCHING LOCAL AGENT SESSIONS' : 'LOCAL WORKSPACE VIEWER'
+  element('footer-status').textContent = state.busy ? (state.sourceStatus ? `OPENING · ${state.sourceStatus.toUpperCase()}` : 'OPENING WORKSPACE…') : allT3 ? 'ALL T3 PROJECTS · READ ONLY' : state.runtime === 't3' ? 'T3 TEAMS · READ ONLY' : state.url ? 'WATCHING LOCAL AGENT SESSIONS' : 'LOCAL WORKSPACE VIEWER'
   if (state.url !== currentURL) {
     currentURL = state.url
     element('graph').src = state.url ? `${state.url}/?desktop=1&widget=${widgetMode ? '1' : '0'}${allT3 ? '&scope=all' : ''}` : 'about:blank'

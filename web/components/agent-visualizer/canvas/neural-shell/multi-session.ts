@@ -527,11 +527,7 @@ export function buildLiveCosmos(
   }
 
   const isFallbackIdle = activeDirect.length === 0 && ordered.length === 0
-  let chosen = ordered
-  if (isFallbackIdle && entries.length) {
-    const sorted = [...entries].sort((a, b) => b.updatedAt - a.updatedAt)
-    chosen = [sorted[0]]
-  }
+  const chosen = ordered
 
   const maxSystems = viewport.width < 520 ? 6 : 8
   const slice = chosen.slice(0, maxSystems)
@@ -1517,4 +1513,127 @@ export function hitLiveCosmos(
     if (nx * nx + ny * ny <= 1) return { sessionId: sys.sessionId, nodeId: null }
   }
   return null
+}
+
+const STANDBY_GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
+
+/** Static calm 3D geodesic Dormant Resonance Sphere rendered when Live mode is in Standby (0 FPS). */
+export function renderLiveStandbyFrame(
+  ctx: CanvasRenderingContext2D,
+  viewport: NeuralViewport,
+  dpr: number,
+): void {
+  const w = Math.max(1, viewport.width)
+  const h = Math.max(1, viewport.height)
+  const cx = w * 0.5
+  const cy = Math.max(76, h * 0.44)
+  const r = clamp(Math.min(w, h) * 0.16, 46, 84)
+  const yaw = 0.42
+  const pitch = 0.28
+  const cyaw = Math.cos(yaw)
+  const syaw = Math.sin(yaw)
+  const cp = Math.cos(pitch)
+  const sp = Math.sin(pitch)
+
+  ctx.save()
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.globalAlpha = 1
+  ctx.fillStyle = NEURAL_PALETTE.bgMid
+  ctx.fillRect(0, 0, w, h)
+
+  // Subtle background micro-grid using fillRect only (0 live gradients, 0 shadowBlur)
+  const step = 28
+  for (let y = 20; y < h - 12; y += step) {
+    for (let x = 20; x < w - 12; x += step) {
+      const d = Math.hypot((x - cx) / Math.max(1, w * 0.55), (y - cy) / Math.max(1, h * 0.55))
+      const a = Math.max(0, 0.03 * (1 - d * 0.6))
+      if (a <= 0.005) continue
+      ctx.fillStyle = rgba('#ebe0c6', a)
+      ctx.fillRect(x, y, 1, 1)
+    }
+  }
+
+  ctx.globalCompositeOperation = 'lighter'
+  blit(ctx, glowS('#7ea3b8', dpr), cx, cy, r * 3.1, 0.2)
+
+  ctx.lineWidth = 0.7
+  ctx.strokeStyle = '#7ea3b8'
+  ctx.globalAlpha = 0.13
+  ctx.beginPath()
+  ctx.arc(cx, cy, r * 1.42, 0, TAU)
+  ctx.stroke()
+
+  ctx.strokeStyle = '#9cb4a8'
+  ctx.globalAlpha = 0.17
+  ctx.beginPath()
+  ctx.arc(cx, cy, r * 1.02, 0, TAU)
+  ctx.stroke()
+
+  const pts: Array<{ ux: number; uy: number; uz: number; x: number; y: number; depth: number }> = []
+  const count = 24
+  for (let i = 0; i < count; i++) {
+    const y0 = 1 - (i / (count - 1)) * 2
+    const rad = Math.sqrt(Math.max(0, 1 - y0 * y0))
+    const th = i * STANDBY_GOLDEN_ANGLE
+    const ux = Math.cos(th) * rad
+    const uy = y0
+    const uz = Math.sin(th) * rad
+    const x1 = ux * cyaw - uz * syaw
+    const z1 = ux * syaw + uz * cyaw
+    const y2 = uy * cp - z1 * sp
+    const z2 = uy * sp + z1 * cp
+    pts.push({
+      ux,
+      uy,
+      uz,
+      x: cx + x1 * r,
+      y: cy + y2 * r * 0.94,
+      depth: clamp((z2 + 1) * 0.5, 0, 1),
+    })
+  }
+
+  ctx.lineWidth = 0.65
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i]
+    for (let j = i + 1; j < pts.length; j++) {
+      const b = pts[j]
+      const dist = Math.hypot(a.ux - b.ux, a.uy - b.uy, a.uz - b.uz)
+      if (dist > 0.96) continue
+      const avgD = (a.depth + b.depth) * 0.5
+      ctx.strokeStyle = avgD > 0.5 ? '#7ea3b8' : '#9cb4a8'
+      ctx.globalAlpha = 0.06 + avgD * 0.12
+      ctx.beginPath()
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(b.x, b.y)
+      ctx.stroke()
+    }
+  }
+
+  for (const p of pts) {
+    if (p.depth > 0.45) {
+      blit(ctx, pinS('#d4c9b2', dpr), p.x, p.y, 4.2 + p.depth * 2.2, 0.28 + p.depth * 0.34)
+    } else {
+      ctx.fillStyle = '#7ea3b8'
+      ctx.globalAlpha = 0.18 + p.depth * 0.2
+      ctx.beginPath()
+      ctx.arc(p.x, p.y, 1.3, 0, TAU)
+      ctx.fill()
+    }
+  }
+
+  blit(ctx, rayS('#d4c9b2', dpr), cx, cy, 46, 0.34)
+  blit(ctx, glowS('#9cb4a8', dpr), cx, cy, 34, 0.32)
+  blit(ctx, pinS('#f5e8cc', dpr), cx, cy, 11, 0.82)
+
+  ctx.strokeStyle = '#9cb4a8'
+  ctx.lineWidth = 1
+  ctx.globalAlpha = 0.44
+  ctx.beginPath()
+  ctx.arc(cx, cy, 9.5, 0, TAU)
+  ctx.stroke()
+
+  ctx.restore()
+  ctx.globalCompositeOperation = 'source-over'
+  ctx.globalAlpha = 1
 }

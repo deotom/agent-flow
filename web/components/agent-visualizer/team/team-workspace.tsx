@@ -436,6 +436,7 @@ export interface BoardLiveResult {
   slotOrder: string[]
   isFallbackIdle: boolean
   liveCount: number
+  linkedCount: number
   totalWorkingAgents: number
   totalNeedsYou: number
 }
@@ -544,11 +545,8 @@ export function resolveBoardLiveSessions(
   }
 
   const isFallbackIdle = ordered.length === 0
-  let entries = ordered
-  if (isFallbackIdle && mapped.length > 0) {
-    const latestEntry = [...mapped].sort((a, b) => b.updatedAt - a.updatedAt)[0]
-    entries = [latestEntry]
-  }
+  const entries = ordered
+  const linkedCount = isFallbackIdle ? 0 : entries.filter(entry => !entry.isLive).length
 
   const totalWorkingAgents = directActive.reduce((sum, entry) => sum + entry.working + (entry.leadActive ? 1 : 0), 0)
   const totalNeedsYou = directActive.reduce((sum, entry) => sum + entry.needsYou, 0)
@@ -558,6 +556,7 @@ export function resolveBoardLiveSessions(
     slotOrder: isFallbackIdle ? [] : entries.map(entry => entry.session.id),
     isFallbackIdle,
     liveCount: directActive.length,
+    linkedCount,
     totalWorkingAgents,
     totalNeedsYou,
   }
@@ -940,7 +939,7 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
     ? (boardLive.totalNeedsYou > 0 ? '#ffb338' : !boardLive.isFallbackIdle ? '#4fd1c5' : '#9b9380')
     : (focusedBoardEntry?.needsYou ? '#ffb338' : focusedBoardEntry?.isLive ? '#4fd1c5' : '#9b9380')
   const boardHudTitle = boardViewMode === 'live'
-    ? (boardLive.isFallbackIdle ? 'Live · Idle' : `Live · ${boardLive.liveCount} Working`)
+    ? (boardLive.isFallbackIdle ? 'Live · Standby' : `Live · ${boardLive.liveCount} Working`)
     : (focusedBoardEntry?.title ?? 'Select session')
   const boardHud = hasMultipleBoardSessions ? (
     <div className="af-board-hud" ref={boardHudRef}>
@@ -962,13 +961,16 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
           {boardViewMode === 'live' ? (
             <>
               {boardLive.isFallbackIdle
-                ? <li style={{ color: '#b5ad98' }}><i style={{ background: '#9b9380' }} /><span>all idle · showing latest</span></li>
+                ? <li style={{ color: '#b5ad98' }}><i style={{ background: '#9b9380' }} /><span>all quiet · standby</span></li>
                 : <li style={{ color: '#4fd1c5' }}><i style={{ background: '#4fd1c5' }} /><span>{boardLive.liveCount} {boardLive.liveCount === 1 ? 'team working' : 'teams working'}</span></li>}
               {boardLive.totalWorkingAgents > 0 && (
                 <li style={{ color: '#eebd76' }}><i style={{ background: '#eebd76' }} /><span>{boardLive.totalWorkingAgents} active</span></li>
               )}
               {boardLive.totalNeedsYou > 0 && (
                 <li style={{ color: '#ffb338' }}><i style={{ background: '#ffb338' }} /><span>{boardLive.totalNeedsYou} needs you</span></li>
+              )}
+              {!boardLive.isFallbackIdle && boardLive.linkedCount > 0 && (
+                <li style={{ color: '#f7dca0' }}><i style={{ background: '#f7dca0' }} /><span>+{boardLive.linkedCount} linked</span></li>
               )}
             </>
           ) : focusedBoardEntry && (
@@ -1016,7 +1018,9 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
             <span className="af-board-dot" style={{ background: boardLive.isFallbackIdle ? '#9b9380' : '#4fd1c5' }} aria-hidden="true" />
             <span className="af-board-option-title">Live · All Active Sessions</span>
             <span className="af-board-option-meta" style={{ color: !boardLive.isFallbackIdle ? '#4fd1c5' : undefined }}>
-              {boardLive.isFallbackIdle ? 'idle' : `${boardLive.liveCount} working`}
+              {boardLive.isFallbackIdle
+                ? 'standby'
+                : `${boardLive.liveCount} working${boardLive.linkedCount > 0 ? ` · +${boardLive.linkedCount} linked` : ''}`}
             </span>
           </button>
           {boardLive.allSessions.map(entry => {
@@ -1200,26 +1204,33 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
                   </div>
                 )}
                 <div className="af-board-live-stack">
-                  {liveEntriesData.map(({ entry, mission: itemMission }) => itemMission && (
-                    <LiveBoardTeamSection
-                      key={entry.session.id}
-                      entry={entry}
-                      mission={itemMission}
-                      selectedAgentId={boardLiveSelection?.sessionId === entry.session.id ? boardLiveSelection.agentId : null}
-                      live={live}
-                      motion={animationMode}
-                      visible={visible}
-                      collapsed={collapsedLiveSessions.has(entry.session.id)}
-                      teamSnapshots={teamSnapshots}
-                      atlas={avatarArt}
-                      identitySlots={identitySlots}
-                      DesktopGraph={DesktopGraph}
-                      onSelectInSession={selectInLiveSession}
-                      onFocusSession={focusBoardSession}
-                      onToggleCollapse={toggleLiveCollapsed}
-                      showHeader={hasMultipleBoardSessions}
+                  {boardLive.isFallbackIdle ? (
+                    <BoardStandbyCard
+                      idleCount={boardLive.allSessions.length}
+                      onOpenLatest={boardLive.allSessions[0] ? () => focusBoardSession(boardLive.allSessions[0].session.id) : undefined}
                     />
-                  ))}
+                  ) : (
+                    liveEntriesData.map(({ entry, mission: itemMission }) => itemMission && (
+                      <LiveBoardTeamSection
+                        key={entry.session.id}
+                        entry={entry}
+                        mission={itemMission}
+                        selectedAgentId={boardLiveSelection?.sessionId === entry.session.id ? boardLiveSelection.agentId : null}
+                        live={live}
+                        motion={animationMode}
+                        visible={visible}
+                        collapsed={collapsedLiveSessions.has(entry.session.id)}
+                        teamSnapshots={teamSnapshots}
+                        atlas={avatarArt}
+                        identitySlots={identitySlots}
+                        DesktopGraph={DesktopGraph}
+                        onSelectInSession={selectInLiveSession}
+                        onFocusSession={focusBoardSession}
+                        onToggleCollapse={toggleLiveCollapsed}
+                        showHeader={hasMultipleBoardSessions}
+                      />
+                    ))
+                  )}
                 </div>
               </section>
             ) : (
@@ -1231,7 +1242,13 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
             {boardHud}
             <div className="jv-board" ref={list} onScroll={event => { if (selectedSessionId) scrolls.current.set(selectedSessionId, event.currentTarget.scrollTop) }}>
               {boardLiveActive ? (
-                liveEntriesData.map(({ entry, teamView }) => {
+                boardLive.isFallbackIdle ? (
+                  <BoardStandbyCard
+                    idleCount={boardLive.allSessions.length}
+                    onOpenLatest={boardLive.allSessions[0] ? () => focusBoardSession(boardLive.allSessions[0].session.id) : undefined}
+                  />
+                ) : (
+                  liveEntriesData.map(({ entry, teamView }) => {
                   const teamGuides = treeGuides(teamView.rows.map(row => rowDepth(row, widget)))
                   const collapsed = collapsedLiveSessions.has(entry.session.id)
                   const relay = describeTeamRelay(entry.snapshot, teamSnapshots)
@@ -1274,6 +1291,7 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
                     </section>
                   )
                 })
+                )
               ) : view ? (
                 <>
                   <ol className="jv-tree" aria-label="Team members">
@@ -1312,6 +1330,22 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
 
       {desktopPortraits&&promptBar?<div id="af-office-composer" hidden={office&&!officeComposerOpen}>{promptBar}</div>:promptBar}
       {widget && <footer className="jv-foot"><ConnectionPill connection={connection} health={health} now={now} compact /></footer>}
+    </div>
+  )
+}
+
+function BoardStandbyCard({ idleCount, onOpenLatest }: { idleCount: number; onOpenLatest?: () => void }) {
+  return (
+    <div className="af-board-standby" role="status">
+      <div className="af-board-standby-title">All quiet</div>
+      <p className="af-board-standby-sub">
+        No active teams ({idleCount} idle). Live teams appear here automatically.
+      </p>
+      {onOpenLatest && (
+        <button type="button" className="af-board-standby-btn" onClick={onOpenLatest}>
+          Open latest team
+        </button>
+      )}
     </div>
   )
 }

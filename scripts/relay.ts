@@ -604,7 +604,7 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
         sendSSE(res, { type: 't3-projects', projects: t3Watcher.projects })
         sendSSE(res, { type: 't3-replies', replies: t3Watcher.replies })
       }
-      if (sessionList.length > 0) {
+      if (sessionList.length > 0 || (t3Watcher && t3Watcher.sourceHealth?.state === 'ok')) {
         sendSSE(res, { type: 'session-list', sessions: sessionList })
       }
 

@@ -5,7 +5,8 @@ import {it} from 'node:test'
 import type { TeamSnapshot } from '../lib/team-types'
 const previousCss=require.extensions['.css']
 require.extensions['.css']=()=>{}
-const { ORB_REPLY_MAX_AGE, collectOrbLifecycleBursts, orbAnimationDelay, stepOrbReplyFade } = require('../components/orb/orb-view') as typeof import('../components/orb/orb-view')
+const { ORB_REPLY_MAX_AGE, collectOrbLifecycleBursts, orbAnimationDelay, resolveOrbHitTarget, stepOrbReplyFade } = require('../components/orb/orb-view') as typeof import('../components/orb/orb-view')
+const { layoutOrbConstellation } = require('../components/orb/orb-constellation') as typeof import('../components/orb/orb-constellation')
 if(previousCss)require.extensions['.css']=previousCss
 else delete require.extensions['.css']
 
@@ -32,12 +33,15 @@ it('steps orb reply fade to rest without a continuous idle timer', () => {
   assert.deepEqual(snappedExpired, { alpha: 0, nextDelayMs: null })
 })
 
-it('schedules live orb animation by health, visibility, workload, and density', () => {
+it('schedules live orb animation by health, visibility, workload, standby, hover, and density', () => {
   assert.equal(orbAnimationDelay('ok', false, true, false, 40), 33)
   assert.equal(orbAnimationDelay('ok', false, false, true, 40), 33)
   assert.equal(orbAnimationDelay('ok', false, true, false, 300), 45)
   assert.equal(orbAnimationDelay('ok', false, false, false, 40), 66)
   assert.equal(orbAnimationDelay('ok', false, false, false, 300), 90)
+  assert.equal(orbAnimationDelay('ok', false, false, false, 24, true, false), 110)
+  assert.equal(orbAnimationDelay('ok', false, false, false, 24, true, true), 45)
+  assert.equal(orbAnimationDelay('ok', false, false, true, 24, true, false), 33)
   assert.equal(orbAnimationDelay('ok', true, true, false, 40), null)
   assert.equal(orbAnimationDelay('stale', false, true, false, 40), null)
   assert.equal(orbAnimationDelay('offline', false, true, false, 40), null)
@@ -132,4 +136,72 @@ it('detects Lead ignite/complete/fail and sub-agent spawn/settle/fail bursts in 
     400,
   )
   assert.deepEqual(failed.workerBursts.map(b => [b.workerId, b.kind]), [['t3:new\0w2', 'fail']])
+
+  // Empty-baseline hydration (0 teams -> 1st Lead) still ignites the first Lead
+  const hydratedZero = collectOrbLifecycleBursts(new Map(), new Map(), [], pos, true, 500)
+  assert.deepEqual(hydratedZero.leadBursts, [])
+  const firstFromZero = collectOrbLifecycleBursts(
+    hydratedZero.nextLeads,
+    hydratedZero.nextWorkers,
+    [team('t3:first', [mkAgent('lead', 'running', 'lead')])],
+    pos,
+    true,
+    600,
+  )
+  assert.deepEqual(firstFromZero.leadBursts.map(b => [b.leadId, b.kind]), [['t3:first\0lead', 'ignite']])
+})
+
+it('resolves clicked orb targets with unprefixed raw agentId and sessionId', () => {
+  const scene = layoutOrbConstellation(
+    [
+      {
+        id: 't3:s1\0lead',
+        parentId: null,
+        role: 'lead',
+        name: 'Lead',
+        runtime: 'claude',
+        model: null,
+        status: 'thinking',
+        task: null,
+        activities: [],
+        requestKind: null,
+        context: null,
+        toolCallCount: 0,
+        hasThread: true,
+        startedAt: 1,
+        updatedAt: 1,
+        completedAt: null,
+        sessionId: 't3:s1',
+        teamTitle: 'Team 1',
+      },
+      {
+        id: 't3:s1\0w-sub',
+        parentId: 't3:s1\0lead',
+        role: 'worker',
+        name: 'Worker',
+        runtime: 'codex',
+        model: null,
+        status: 'running',
+        task: null,
+        activities: [],
+        requestKind: null,
+        context: null,
+        toolCallCount: 0,
+        hasThread: true,
+        startedAt: 2,
+        updatedAt: 2,
+        completedAt: null,
+        sessionId: 't3:s1',
+        teamTitle: 'Team 1',
+      },
+    ],
+    [],
+  )
+  const workerPt = scene.byId.get('t3:s1\0w-sub')!
+  assert.deepEqual(resolveOrbHitTarget(scene, workerPt.x, workerPt.y), {
+    id: 't3:s1\0w-sub',
+    sessionId: 't3:s1',
+    agentId: 'w-sub',
+  })
+  assert.equal(resolveOrbHitTarget(null, 0, 0), null)
 })

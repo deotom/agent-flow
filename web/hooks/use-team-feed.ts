@@ -50,12 +50,13 @@ export function reconcileSnapshots(snapshots: Record<string, TeamSnapshot>, sess
   return Object.fromEntries(ids.filter(id => keep.has(id)).map(id => [id, snapshots[id]]))
 }
 
-export function useTeamFeed(): { snapshots: Record<string, TeamSnapshot>; projects: T3ProjectInfo[]; replies: Record<string, TeamReply>; locked: string | null; connected: boolean; health: FeedHealth } {
+export function useTeamFeed(): { snapshots: Record<string, TeamSnapshot>; projects: T3ProjectInfo[]; replies: Record<string, TeamReply>; locked: string | null; connected: boolean; hydrated: boolean; health: FeedHealth } {
   const [replies, setReplies] = useState<Record<string, TeamReply>>({})
   const [sourceOk, setSourceOk] = useState(true)
   const [projects, setProjects] = useState<T3ProjectInfo[]>([])
   const [snapshots, setSnapshots] = useState<Record<string, TeamSnapshot>>({})
   const [connected, setConnected] = useState(false)
+  const [hydrated, setHydrated] = useState(false)
   const [locked, setLocked] = useState(lockedTeamId)
   useEffect(() => {
     const source = new EventSource('/events')
@@ -76,6 +77,7 @@ export function useTeamFeed(): { snapshots: Record<string, TeamSnapshot>; projec
         if (Array.isArray(sessions)) {
           const ids = sessions.map(session => (session as { id?: unknown })?.id).filter((id): id is string => typeof id === 'string' && id.startsWith('t3:'))
           setSnapshots(previous => reconcileSnapshots(previous, ids))
+          if (ids.length === 0) setHydrated(true)
         }
         return
       }
@@ -84,16 +86,19 @@ export function useTeamFeed(): { snapshots: Record<string, TeamSnapshot>; projec
       const list = projectsIn(data)
       if (list) { setProjects(list); return }
       const teams = teamSnapshotsIn(data)
-      if (teams.length) setSnapshots(previous => {
-        const next = { ...previous }
-        for (const team of teams) next[team.sessionId] = team
-        return next
-      })
+      if (teams.length) {
+        setHydrated(true)
+        setSnapshots(previous => {
+          const next = { ...previous }
+          for (const team of teams) next[team.sessionId] = team
+          return next
+        })
+      }
     }
     // The main view can lock a team while the orb is open.
     const storage = () => setLocked(lockedTeamId())
     window.addEventListener('storage', storage)
     return () => { source.close(); window.removeEventListener('storage', storage) }
   }, [])
-  return { snapshots, projects, replies, locked, connected, health: !connected ? 'offline' : sourceOk ? 'ok' : 'stale' }
+  return { snapshots, projects, replies, locked, connected, hydrated, health: !connected ? 'offline' : sourceOk ? 'ok' : 'stale' }
 }

@@ -82,5 +82,5 @@ test('package options exclude nested experimental builds but retain the actual a
  await new Promise(resolve=>setImmediate(resolve))
  assert.ok(options)
  for(const file of ['/artifacts.local','/artifacts.local/desktop-old/Agent Flow.exe','/artifacts.local/desktop-old/resources/app.asar'])assert.ok(options.ignore.some(pattern=>pattern.test(file)),file)
- for(const file of ['/main.cjs','/dist/webview/index.js','/dist/webview/index.css'])assert.ok(!options.ignore.some(pattern=>pattern.test(file)),file)
+ for(const file of ['/main.cjs','/dist/webview/index.js','/dist/webview/index.css','/dist/webview/orb.js','/dist/webview/orb.css'])assert.ok(!options.ignore.some(pattern=>pattern.test(file)),file)
 })

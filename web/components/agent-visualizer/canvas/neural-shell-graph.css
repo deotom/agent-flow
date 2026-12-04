@@ -341,3 +341,63 @@
   font-style: italic;
   font-size: 11px;
 }
+
+.af-ns-standby {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 18px 14px;
+  pointer-events: none;
+}
+
+.af-ns-standby-card {
+  pointer-events: auto;
+  max-width: 310px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(16, 18, 16, 0.86);
+  border: 1px solid rgba(156, 180, 168, 0.25);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  text-align: center;
+}
+
+.af-ns-standby-title {
+  color: #f2ead9;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.af-ns-standby-sub {
+  margin-top: 2px;
+  color: #9b9380;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.af-ns-standby-actions {
+  margin-top: 9px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.af-ns-standby-actions button {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #353930;
+  background: #1f231d;
+  color: #e6decb;
+  font: 600 10.5px/1.2 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.af-ns-standby-actions button:hover {
+  border-color: rgba(238, 189, 118, 0.58);
+  background: #282c24;
+  color: #f5ede0;
+}

@@ -260,6 +260,7 @@ poll(): void {
             FROM orchestration_v2_projection_turn_items x
             JOIN cross_runs cr ON cr.thread_id = x.thread_id AND cr.run_id = x.run_id
             WHERE x.type IN ('dynamic_tool', 'mcp_tool_call')
+              AND instr(x.payload_json, 't3_thread_') > 0
               AND (json_extract(x.payload_json, '$.toolName') LIKE '%t3_thread_send%'
                 OR json_extract(x.payload_json, '$.toolName') LIKE '%t3_thread_read%'
                 OR json_extract(x.payload_json, '$.toolName') LIKE '%t3_thread_wait%')
