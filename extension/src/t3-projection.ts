@@ -357,7 +357,8 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
         : activities.length ? 'running' : running(status) ? 'thinking'
         : terminalFailure.has(text(status)) ? 'failed' : terminalCancelled.has(text(status)) ? 'cancelled'
         : id !== rootId && terminalSuccess.has(text(status)) ? 'done' : 'idle'
-      const shownStatus: TeamAgentRow['status'] = background.length && (baseStatus === 'idle' || baseStatus === 'done') ? 'background' : baseStatus
+      // A cancelled run (e.g. a steered turn) can still leave background commands T3 waits on; the graph treats it as busy too.
+      const shownStatus: TeamAgentRow['status'] = background.length && (baseStatus === 'idle' || baseStatus === 'done' || baseStatus === 'cancelled') ? 'background' : baseStatus
       teamAgents.push({
         id: nodeForThread.get(id)!, parentId: task ? taskParent(task) ?? null : parentId ? nodeForThread.get(parentId) ?? null : null,
         role: id === rootId ? 'lead' : 'worker', name: text(task && payloadFor(task).title) || text(row.title),
@@ -401,7 +402,7 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
         : activities.length ? 'running' : running(statusValue) ? 'thinking'
         : terminalFailure.has(statusValue) ? 'failed' : terminalCancelled.has(statusValue) ? 'cancelled' : 'done'
       const background = backgroundActivities(provider, payloadFor)
-      const teamStatus: TeamAgentRow['status'] = background.length && baseStatus === 'done' ? 'background' : baseStatus
+      const teamStatus: TeamAgentRow['status'] = background.length && (baseStatus === 'done' || baseStatus === 'cancelled') ? 'background' : baseStatus
       teamAgents.push({ id: nodeForThread.get(`task:${text(task.subagent_id)}`)!, parentId: taskParent(task) ?? null,
         role: 'worker', name: text(p.title) || 'Subagent', runtime: teamRuntime(task.driver, task.provider) ?? null,
         model: text(p.model) || null, status: teamStatus, taskRole: taskRole(p.role), task: capped(p.prompt), activities: teamStatus === 'background' ? background : activities,

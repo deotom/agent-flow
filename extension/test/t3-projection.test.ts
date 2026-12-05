@@ -173,6 +173,18 @@ test('keeps a lead whose run ended busy while T3 waits on its background command
   assert.equal(after.session.status, 'completed')
 })
 
+test('a lead whose run was cancelled stays busy in the team while background commands are pending', () => {
+  const data = fixture()
+  data.runs[0].status = 'cancelled'
+  data.items = []
+  data.providerThreads[0] = row({ provider_thread_id: 'p-lead', thread_id: 'lead', driver: 'claudeAgent' }, { pendingBackgroundTasks: [{ taskId: 'b1', kind: 'command' }] })
+  const team = projectT3Teams(data, ['d:/project/th']).find(t => t.session.id === 't3:lead')!
+  assert.equal(team.session.status, 'active')
+  assert.equal((team.event.payload.agents as T3Row[])[0].state, 'thinking')
+  // Graph and team must agree, or every team-based mode drops this session.
+  assert.equal((team.event.payload.team as TeamSnapshot).agents[0].status, 'background')
+})
+
 test('all-projects scope (null) takes teams from every project and names each project', () => {
   const data = fixture()
   data.projects[1].title = 'Other app'
