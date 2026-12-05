@@ -82,7 +82,7 @@ function isOrbDockedBottom() {
 let worker
 let pendingWorker
 let settings = { alwaysOnTop: true, lastFolder: '', widgetMode: true, runtime: 'auto', dock: 'off', dockWidth: 380,
-  widgetSize: { width: 360, height: 360 }, fullSize: { width: 1120, height: 800 }, orbAudioReactive: true }
+  widgetSize: { width: 360, height: 360 }, fullSize: { width: 1120, height: 800 }, orbAudioReactive: true, orbDarkBackdrop: false }
 let orbDockedBottom = true
 let docking = false
 let state = { folder: '', url: '', busy: false, error: '', sourceStatus: '' }
@@ -131,6 +131,7 @@ function loadSettings() {
       orbPosition: validPosition(saved.orbPosition),
       orbScale: ORB_SCALES.includes(saved.orbScale) ? saved.orbScale : 0.8,
       orbAudioReactive: typeof saved.orbAudioReactive === 'boolean' ? saved.orbAudioReactive : true,
+      orbDarkBackdrop: saved.orbDarkBackdrop === true,
     }
   } catch { /* First launch or invalid settings: use defaults. */ }
 }
@@ -531,7 +532,16 @@ function sendOrbLayout(expanded) {
     scale: orbSize().scale,
     dockedBottom,
     audioReactive: settings.orbAudioReactive !== false,
+    darkBackdrop: settings.orbDarkBackdrop === true,
   })
+}
+/** Optional dark glass behind the Orb for maximum contrast; off by default (keyline halo only). */
+function setOrbDarkBackdrop(enabled) {
+  if (typeof enabled !== 'boolean' || enabled === (settings.orbDarkBackdrop === true)) return
+  settings.orbDarkBackdrop = enabled
+  try { saveSettings() } catch (error) { state.error = `Could not remember preferences: ${error.message}` }
+  sendOrbLayout(orbExpanded)
+  publish()
 }
 function setOrbAudioReactive(enabled) {
   if (typeof enabled !== 'boolean' || enabled === (settings.orbAudioReactive !== false)) return
@@ -656,6 +666,8 @@ function registerIPC() {
         label, type: 'radio', checked: orbSize().scale === scale, click: () => setOrbScale(scale) })) },
       { label: 'Audio reactive', type: 'checkbox', checked: settings.orbAudioReactive !== false,
         click: () => setOrbAudioReactive(!(settings.orbAudioReactive !== false)) },
+      { label: 'Dark backdrop', type: 'checkbox', checked: settings.orbDarkBackdrop === true,
+        click: () => setOrbDarkBackdrop(!(settings.orbDarkBackdrop === true)) },
       { type: 'separator' },
       { label: 'Quit Agent Flow', click: () => app.quit() },
     ]).popup({ window: orbWin }),

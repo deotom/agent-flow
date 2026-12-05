@@ -25,6 +25,7 @@ import {
 } from '../agent-visualizer/canvas/neural-shell/types'
 import {
   ORB_RADIUS,
+  drawOrbBackdrop,
   drawOrbConstellation,
   hitOrbConstellation,
   layoutOrbConstellation,
@@ -34,6 +35,7 @@ import {
 } from './orb-constellation'
 import { startOrbAudioCapture, type OrbAudioController, type OrbAudioStatus } from './orb-audio'
 import { drawOrbPedestal, isPointInOrbPedestal } from './orb-pedestal'
+import { drawWithOrbKeyline } from './orb-keyline'
 import { PromptBar } from '@/components/prompt/prompt-bar'
 import { canNotifyDesktop, canSendPrompts, notifyDesktop } from '@/lib/desktop-actions'
 import { collectAttentionAlerts, createAttentionTracker, formatAttentionNotification, readAttentionNotifyEnabled } from '@/lib/attention-notify'
@@ -56,6 +58,7 @@ interface OrbLayout {
   scale?: number
   dockedBottom?: boolean
   audioReactive?: boolean
+  darkBackdrop?: boolean
 }
 declare global { interface Window { agentFlowOrb?: OrbDesktop } }
 
@@ -394,6 +397,8 @@ export function OrbView() {
   const [dockedBottom, setDockedBottom] = useState(true)
   const dockedBottomRef = useRef(true)
   const [audioReactive, setAudioReactive] = useState(false)
+  const [darkBackdrop, setDarkBackdrop] = useState(false)
+  const darkBackdropRef = useRef(false)
   const [audioState, setAudioState] = useState<OrbAudioStatus>('off')
   const audioControllerRef = useRef<OrbAudioController | null>(null)
   useEffect(() => window.agentFlowOrb?.onLayout?.(next => {
@@ -405,6 +410,10 @@ export function OrbView() {
     }
     if (typeof next.audioReactive === 'boolean') {
       setAudioReactive(next.audioReactive)
+    }
+    if (typeof next.darkBackdrop === 'boolean') {
+      darkBackdropRef.current = next.darkBackdrop
+      setDarkBackdrop(next.darkBackdrop)
     }
     setLayout(next)
   }), [])
@@ -606,8 +615,10 @@ export function OrbView() {
         }
 
         const audioFrame = animate && audioControllerRef.current ? audioControllerRef.current.sample(nowMs) : null
-        drawOrbConstellation(
-          ctx,
+        // Keyline halo keeps lines readable on any wallpaper; the dark glass is an opt-in (right-click > Dark backdrop).
+        if (darkBackdropRef.current) drawOrbBackdrop(ctx, graph.standby, dpr, ctx.globalAlpha)
+        drawWithOrbKeyline(ctx, ORB_SIZE, dpr, CENTER, layer => drawOrbConstellation(
+          layer,
           graph,
           animate ? (nowMs - startMs) / 1000 : null,
           hoverNodeRef.current,
@@ -618,11 +629,13 @@ export function OrbView() {
           hoverGlowRef.current,
           activeWorkerBursts,
           audioFrame?.active ? audioFrame.bass : 0,
-        )
+          audioFrame?.active ? audioFrame.bands : null,
+          false,
+        ))
         for (const pt of graph.points) {
           lastPositionsRef.current.set(pt.agent.id, { x: pt.x, y: pt.y })
         }
-        drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame)
+        drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame, animate ? (nowMs - startMs) / 1000 : 0)
 
         if (answer) {
           if (answer.text !== replyKey) { replyKey = answer.text; replyAlpha = 0 }
@@ -678,7 +691,7 @@ export function OrbView() {
       dprMedia?.removeEventListener?.('change', onDprChange)
     }
   }, [])
-  useEffect(() => { scheduleRenderRef.current?.() }, [overview, scene, feed.health, reply, scale, dockedBottom])
+  useEffect(() => { scheduleRenderRef.current?.() }, [overview, scene, feed.health, reply, scale, dockedBottom, darkBackdrop])
 
   useEffect(() => {
     const desktop = window.agentFlowOrb
@@ -860,6 +873,7 @@ export function OrbView() {
       <canvas ref={canvas} aria-label={ariaLabel}
         data-docked-bottom={String(dockedBottom)}
         data-audio-reactive={String(audioReactive)}
+        data-dark-backdrop={String(darkBackdrop)}
         data-audio-state={audioState}
         style={{ position: place ? 'absolute' : 'relative', left: place?.left ?? 0, top: place?.top ?? 0,
           width: ORB_SIZE.width * scale, height: ORB_SIZE.height * scale, display: 'block', cursor: 'grab', background: 'transparent' }} />

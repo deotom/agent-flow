@@ -23,7 +23,8 @@ import {
   type NeuralNode,
   type NeuralStatus,
 } from '../agent-visualizer/canvas/neural-shell/types'
-import { blit, darkNebulaS, fitText, glowS, measure, pinS, rayS, roundRectPath } from '../agent-visualizer/canvas/neural-shell/sprites'
+import { ORB_SPARK_COLORS } from './orb-pedestal'
+import { blit, fitText, glowS, measure, offscreenSprite, pinS, rayS, roundRectPath } from '../agent-visualizer/canvas/neural-shell/sprites'
 import { drawBrandLeadMark, drawBrandNodeGlyph, drawLatticeShard, drawLeadBurst, drawPinLockReticle } from '../agent-visualizer/canvas/neural-shell/renderer'
 
 export interface OrbLeadBurst {
@@ -53,6 +54,15 @@ const STANDBY_ACCENT = '#7ea3b8'
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
 export const ORB_RADIUS = 110
 const SHELL_R = 68
+/** Live audio bands (low -> high) the shell resonates with; null when the mic is off or silent. */
+let resonanceBands: readonly number[] | null = null
+
+/** Shell vertices swell in latitude bands: bass at the bottom, treble at the top. */
+export function orbResonance(uy: number, bands: readonly number[] | null): number {
+  if (!bands || !bands.length) return 0
+  const k = Math.round(clamp((uy + 1) * 0.5, 0, 1) * (bands.length - 1))
+  return clamp(bands[bands.length - 1 - k] ?? 0, 0, 1)
+}
 const ORBIT_RX = 95
 const ORBIT_RY = 88
 
@@ -825,9 +835,10 @@ function projectScene(
       : scene.standby
       ? 1 + Math.sin(T * 0.75) * 0.024 + Math.sin(T * 1.1 + v.phase) * 0.012
       : 1 + Math.sin(T * (1.7 + (v.order % 5) * 0.42) + v.phase * 2.0) * 0.055 + Math.cos(T * 2.9 + v.ux * 4.2 + v.uy * 3.1) * 0.028
-    const vx = v.ux * SHELL_R * wave
-    const vy = v.uy * SHELL_R * wave
-    const vz = v.uz * SHELL_R * wave
+    const swell = wave * (1 + orbResonance(v.uy, resonanceBands) * 0.16)
+    const vx = v.ux * SHELL_R * swell
+    const vy = v.uy * SHELL_R * swell
+    const vz = v.uz * SHELL_R * swell
     const x1 = vx * cyR + vz * syR
     const z1 = -vx * syR + vz * cyR
     const y2 = vy * cxR - z1 * sxR
@@ -1852,6 +1863,71 @@ function drawOrbLifecycleBursts(
   }
 }
 
+/**
+ * Orb-only dark glass disc: an even, dense fill almost to the rim with a short feather and a faint
+ * glass rim, so it reads as a deliberate object on white wallpapers instead of a grey smudge,
+ * and the additive mesh keeps its contrast everywhere.
+ */
+function orbSmokeS(dpr: number) {
+  return offscreenSprite('orbGlassDisc', 228, 228, dpr, (g, s) => {
+    const r = s / 2
+    const gr = g.createRadialGradient(r, r, 0, r, r, r)
+    gr.addColorStop(0, 'rgba(7,11,19,0.97)')
+    gr.addColorStop(0.7, 'rgba(8,12,20,0.95)')
+    gr.addColorStop(0.86, 'rgba(8,12,20,0.7)')
+    gr.addColorStop(0.95, 'rgba(8,12,20,0.16)')
+    gr.addColorStop(1, 'rgba(8,12,20,0)')
+    g.fillStyle = gr
+    g.fillRect(0, 0, s, s)
+    g.strokeStyle = 'rgba(190,225,255,0.10)'
+    g.lineWidth = 1
+    g.beginPath()
+    g.arc(r, r, r * 0.88, 0, Math.PI * 2)
+    g.stroke()
+  })
+}
+/** Dark glass behind the Orb; density < 1 leaves only a light smoke (used with the keyline halo). */
+export function drawOrbBackdrop(ctx: CanvasRenderingContext2D, standby: boolean, dpr: number, density = 1): void {
+  const alpha = ctx.globalAlpha
+  ctx.globalCompositeOperation = 'source-over'
+  blit(ctx, orbSmokeS(dpr), 0, 0, standby ? 204 : 216, density * (standby ? 0.9 : 1))
+  ctx.globalAlpha = alpha
+}
+
+/** Two sonar rings leave the shell rim while the bass is strong; nothing is drawn in silence. */
+export function orbSonarRings(T: number, bass: number): Array<{ r: number; alpha: number }> {
+  const b = clamp(bass, 0, 1)
+  if (b < 0.06) return []
+  const rings: Array<{ r: number; alpha: number }> = []
+  for (let i = 0; i < 2; i++) {
+    const p = (T * 0.85 + i * 0.5) % 1
+    rings.push({ r: SHELL_R * (1.04 + p * 0.3), alpha: (1 - p) * Math.min(0.75, 0.18 + b * 0.75) })
+  }
+  return rings
+}
+
+/** Sonar rings carry the spectrum: nine coloured arcs (same palette as the ridge sparks), each lit by its band, slowly turning. */
+function drawOrbSonar(ctx: CanvasRenderingContext2D, T: number, bass: number, bands: readonly number[] | null, baseAlpha: number): void {
+  const rings = orbSonarRings(T, bass)
+  if (!rings.length) return
+  const n = ORB_SPARK_COLORS.length
+  const step = TAU / n
+  const turn = T * 0.25
+  ctx.globalCompositeOperation = 'lighter'
+  ctx.lineWidth = 1.6
+  ctx.lineCap = 'round'
+  ctx.setLineDash([])
+  for (const ring of rings) {
+    for (let i = 0; i < n; i++) {
+      const level = clamp(bands?.[i] ?? bass, 0, 1)
+      ctx.strokeStyle = ORB_SPARK_COLORS[i]
+      ctx.globalAlpha = baseAlpha * ring.alpha * (0.35 + 0.65 * level)
+      ctx.beginPath()
+      ctx.arc(0, 0, ring.r, turn + i * step, turn + (i + 1) * step + 0.02)
+      ctx.stroke()
+    }
+  }
+}
 export function drawOrbConstellation(
   ctx: CanvasRenderingContext2D,
   scene: OrbConstellationScene,
@@ -1864,24 +1940,29 @@ export function drawOrbConstellation(
   hoverGlow = 0,
   workerBursts: readonly OrbWorkerBurst[] = [],
   audioBass = 0,
+  audioBands: readonly number[] | null = null,
+  withBackdrop = true,
 ): void {
   const focus = hovered ? scene.byId.get(hovered) : undefined
   const live = time !== null
   const T = live ? time : STILL_T
+  resonanceBands = live ? audioBands : null
   stepOrbConstellation(scene, time, viewTiltX, viewTiltY)
+  resonanceBands = null
 
   ctx.save()
   const baseAlpha = ctx.globalAlpha
 
   // 0. Borderless radial atmospheric contrast smoke so additive web beams pop on both light and dark wallpapers
   ctx.globalCompositeOperation = 'source-over'
-  blit(ctx, darkNebulaS(dpr), 0, 0, scene.standby ? 204 : 214, baseAlpha * (scene.standby ? 0.78 : 0.88))
+  if (withBackdrop) drawOrbBackdrop(ctx, scene.standby, dpr, baseAlpha)
 
   if (scene.standby) {
     drawOrbShellHalf(ctx, scene, T, live, undefined, baseAlpha, dpr, 'back', hoverGlow)
     drawOrbStandbyCore(ctx, T, live, baseAlpha, dpr, hoverGlow, audioBass)
     drawOrbShellHalf(ctx, scene, T, live, undefined, baseAlpha, dpr, 'front', hoverGlow)
     drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha)
+    if (live) drawOrbSonar(ctx, T, audioBass, audioBands, baseAlpha)
     ctx.restore()
     ctx.globalCompositeOperation = 'source-over'
     ctx.globalAlpha = 1
@@ -1904,6 +1985,7 @@ export function drawOrbConstellation(
 
   // 8. Lead & Sub-agent start / finish / failure lifecycle bursts
   drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha)
+  if (live) drawOrbSonar(ctx, T, audioBass, audioBands, baseAlpha)
 
   // 9. Hover delegation beam + glass pill callout
   if (focus) drawHoverFocusCallout(ctx, scene, focus, baseAlpha, dpr)

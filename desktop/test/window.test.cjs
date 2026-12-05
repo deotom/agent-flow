@@ -509,7 +509,7 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   assert.deepEqual(orb.getPosition(), [121, 30])
   sendOrb(orb, 'menu')
   assert.equal(menus[0].window, orb)
-  assert.deepEqual(Array.from(menus[0].template, item => item.label || item.type), ['Open Agent Flow', 'Size', 'Audio reactive', 'separator', 'Quit Agent Flow'])
+  assert.deepEqual(Array.from(menus[0].template, item => item.label || item.type), ['Open Agent Flow', 'Size', 'Audio reactive', 'Dark backdrop', 'separator', 'Quit Agent Flow'])
   sendOrb(orb, 'open-full')
   assert.equal(orb.destroyed, true)
   assert.equal(invoke('state').orbOpen, false)
@@ -696,6 +696,20 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   menus.at(-1).template.find(item => item.label === 'Audio reactive').click()
   assert.equal(invoke('state').orbAudioReactive, true)
   assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].audioReactive, true)
+
+  // Dark backdrop is an opt-in right-click toggle (off by default), remembered and pushed to the Orb.
+  assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].darkBackdrop, false)
+  sendOrb(orb, 'menu')
+  const backdropItem = menus.at(-1).template.find(item => item.label === 'Dark backdrop')
+  assert.equal(backdropItem.type, 'checkbox')
+  assert.equal(backdropItem.checked, false)
+  backdropItem.click()
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'desktop-settings.json'), 'utf8')).orbDarkBackdrop, true)
+  assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].darkBackdrop, true)
+  sendOrb(orb, 'menu')
+  assert.equal(menus.at(-1).template.find(item => item.label === 'Dark backdrop').checked, true)
+  menus.at(-1).template.find(item => item.label === 'Dark backdrop').click()
+  assert.equal(orb.sent.findLast(([ch]) => ch === 'orb:layout')[1].darkBackdrop, false)
 
   const closedOrb = orb
   invoke('toggle-orb')

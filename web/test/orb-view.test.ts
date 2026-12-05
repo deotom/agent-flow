@@ -6,14 +6,14 @@ import type { TeamSnapshot } from '../lib/team-types'
 const previousCss=require.extensions['.css']
 require.extensions['.css']=()=>{}
 const { ORB_REPLY_MAX_AGE, collectOrbLifecycleBursts, orbAnimationDelay, resolveOrbHitTarget, stepOrbReplyFade } = require('../components/orb/orb-view') as typeof import('../components/orb/orb-view')
-const { layoutOrbConstellation } = require('../components/orb/orb-constellation') as typeof import('../components/orb/orb-constellation')
+const { layoutOrbConstellation, orbResonance, orbSonarRings } = require('../components/orb/orb-constellation') as typeof import('../components/orb/orb-constellation')
 const {
   ORB_AUDIO_BAND_COUNT,
   ORB_AUDIO_SILENCE_MS,
   createOrbAudioMeter,
   stepOrbAudioMeter,
 } = require('../components/orb/orb-audio') as typeof import('../components/orb/orb-audio')
-const { drawOrbPedestal, isPointInOrbPedestal } = require('../components/orb/orb-pedestal') as typeof import('../components/orb/orb-pedestal')
+const { drawOrbPedestal, isPointInOrbPedestal, orbPedestalSparks, ORB_SPARK_COLORS } = require('../components/orb/orb-pedestal') as typeof import('../components/orb/orb-pedestal')
 const { clearNeuralSpriteCaches } = require('../components/agent-visualizer/canvas/neural-shell/sprites') as typeof import('../components/agent-visualizer/canvas/neural-shell/sprites')
 const { orbOverview } = require('../lib/orb-model') as typeof import('../lib/orb-model')
 if(previousCss)require.extensions['.css']=previousCss
@@ -256,9 +256,10 @@ it('maps FFT bins into 9 symmetric audio bands with smooth decay and 1.5s silenc
   assert.deepEqual(last.bands, [0, 0, 0, 0, 0, 0, 0, 0, 0])
 })
 
-it('renders docked and floating Holo-Emitter Dock pedestals with 0 live per-frame gradients and 0 shadowBlur', () => {
+it('renders docked and floating Silk Glass Dock pedestals with 0 live per-frame gradients and 0 shadowBlur', () => {
   assert.equal(isPointInOrbPedestal(0, 162, true), true)
-  assert.equal(isPointInOrbPedestal(118, 161, true), true)
+  assert.equal(isPointInOrbPedestal(106, 161, true), true)
+  assert.equal(isPointInOrbPedestal(118, 161, true), false)
   assert.equal(isPointInOrbPedestal(0, 158, false), false)
   assert.equal(isPointInOrbPedestal(0, 140, false), true)
 
@@ -311,6 +312,12 @@ it('renders docked and floating Holo-Emitter Dock pedestals with 0 live per-fram
     energy: 0.56,
     active: true,
   }
+  const silentAudio = {
+    bands: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    bass: 0,
+    energy: 0,
+    active: false,
+  }
 
   const prevDoc = (globalThis as { document?: unknown }).document
   clearNeuralSpriteCaches()
@@ -319,18 +326,22 @@ it('renders docked and floating Holo-Emitter Dock pedestals with 0 live per-fram
   }
   try {
     const warmCtx = mockCtx()
-    for (const docked of [true, false]) {
-      drawOrbPedestal(warmCtx, standbyOver, '#9cb4a8', 2, docked, activeAudio)
-      drawOrbPedestal(warmCtx, liveOver, '#3fd8e0', 2, docked, activeAudio)
-      drawOrbPedestal(warmCtx, alertOver, '#ffae42', 2, docked, activeAudio)
+    for (const audio of [silentAudio, activeAudio]) {
+      for (const docked of [true, false]) {
+        drawOrbPedestal(warmCtx, standbyOver, '#9cb4a8', 2, docked, audio)
+        drawOrbPedestal(warmCtx, liveOver, '#3fd8e0', 2, docked, audio)
+        drawOrbPedestal(warmCtx, alertOver, '#ffae42', 2, docked, audio)
+      }
     }
     liveGradients = 0
     maxShadowBlur = 0
     const ctx = mockCtx()
-    for (const docked of [true, false]) {
-      drawOrbPedestal(ctx, standbyOver, '#9cb4a8', 2, docked, activeAudio)
-      drawOrbPedestal(ctx, liveOver, '#3fd8e0', 2, docked, activeAudio)
-      drawOrbPedestal(ctx, alertOver, '#ffae42', 2, docked, activeAudio)
+    for (const audio of [silentAudio, activeAudio]) {
+      for (const docked of [true, false]) {
+        drawOrbPedestal(ctx, standbyOver, '#9cb4a8', 2, docked, audio)
+        drawOrbPedestal(ctx, liveOver, '#3fd8e0', 2, docked, audio)
+        drawOrbPedestal(ctx, alertOver, '#ffae42', 2, docked, audio)
+      }
     }
     assert.equal(liveGradients, 0, 'drawOrbPedestal must allocate 0 live per-frame gradients once sprites are cached')
     assert.equal(maxShadowBlur, 0, 'drawOrbPedestal must never set shadowBlur')
@@ -339,4 +350,35 @@ it('renders docked and floating Holo-Emitter Dock pedestals with 0 live per-fram
     if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document
     else (globalThis as { document?: unknown }).document = prevDoc
   }
+})
+
+it('resonates the Orb itself with audio: latitude bands, bass sonar and rising ridge sparks, all silent without sound', () => {
+  const bands = [0.9, 0.7, 0.5, 0.3, 0.2, 0.1, 0.05, 0, 0]
+  assert.equal(orbResonance(-1, bands), 0, 'top of the shell follows the highest band')
+  assert.equal(orbResonance(1, bands), 0.9, 'bottom of the shell follows the bass band')
+  assert.equal(orbResonance(0.3, null), 0)
+  assert.deepEqual(orbSonarRings(1.3, 0.03), [], 'no sonar below the bass threshold')
+  const rings = orbSonarRings(1.3, 0.8)
+  assert.equal(rings.length, 2)
+  for (const ring of rings) { assert.ok(ring.r > 68 && ring.r < 68 * 1.4); assert.ok(ring.alpha >= 0 && ring.alpha <= 0.75) }
+    assert.deepEqual(orbPedestalSparks(null, 1), [])
+  assert.deepEqual(orbPedestalSparks({ bands, bass: 0, energy: 0, active: false }, 1), [], 'silence: no sparks, calm hairline only')
+  const sparks = orbPedestalSparks({ bands, bass: 0.6, energy: 0.4, active: true }, 1.7)
+  assert.ok(sparks.length >= 6 && sparks.length <= 18)
+  for (const s of sparks) {
+    assert.ok(s.y <= 124 && s.y >= -80 && Math.abs(s.x) <= 80, 'motes rise from the ridge and flow along the Orb rim')
+    assert.ok(s.alpha >= 0 && s.alpha <= 1)
+    assert.ok((ORB_SPARK_COLORS as readonly string[]).includes(s.color))
+  }
+  assert.ok(new Set(sparks.map(s => s.color)).size >= 5, 'several frequency colours at once')
+  const louder = orbPedestalSparks({ bands: bands.map(b => Math.min(1, b * 1.6)), bass: 0.9, energy: 0.6, active: true }, 1.7)
+  assert.deepEqual(louder.map(s => [s.x, s.y]), sparks.map(s => [s.x, s.y]), 'loudness changes brightness only, never position (no jumping)')
+  const later = orbPedestalSparks({ bands, bass: 0.6, energy: 0.4, active: true }, 1.9)
+  assert.notDeepEqual(later.map(s => s.y), sparks.map(s => s.y), 'sparks move over time')
+})
+
+it('stamps the keyline halo one device pixel around the Orb at every DPR', () => {
+  const { orbKeylineOffsets } = require('../components/orb/orb-keyline') as typeof import('../components/orb/orb-keyline')
+  assert.deepEqual(orbKeylineOffsets(1), [[1, 0], [-1, 0], [0, 1], [0, -1]])
+  assert.deepEqual(orbKeylineOffsets(2), [[2, 0], [-2, 0], [0, 2], [0, -2]])
 })
