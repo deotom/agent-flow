@@ -383,9 +383,14 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
       const contextUsage = object(payloadFor(provider || {}).contextUsage)
       const usedTokens = Number(contextUsage.usedTokens), maxTokens = Number(contextUsage.maxTokens)
       const reported = usedTokens > 0 && maxTokens > 0
+      const statusValue = text(task.status)
+      const background = backgroundActivities(provider, payloadFor)
+      const baseState = tools.length ? 'tool_calling' : running(statusValue) ? 'thinking'
+        : terminalFailure.has(statusValue) ? 'error' : 'complete'
+      const state = background.length && baseState === 'complete' ? 'thinking' : baseState
       agents.push({ id: nodeForThread.get(`task:${text(task.subagent_id)}`), name: text(p.title) || 'Subagent',
         parentId: taskParent(task), isMain: false, runtime: runtime(task.driver, task.provider),
-        model: text(p.model) || undefined, state: tools.length ? 'tool_calling' : running(task.status) || backgroundActivities(provider, payloadFor).length ? 'thinking' : task.status === 'failed' ? 'error' : 'complete',
+        model: text(p.model) || undefined, state,
         task: text(p.prompt), spawnTime: relative(task.started_at), tools, currentTool: tools.at(-1)?.tool,
         tokensUsed: reported ? usedTokens : 0, tokensMax: reported ? maxTokens : 0, toolCalls: itemCount(items) })
       const openRequest = data.requests.filter(request => request.thread_id === task.thread_id && request.node_id === task.parent_node_id
@@ -396,12 +401,10 @@ export function projectT3Teams(data: T3Projection, workspaces: string[] | null, 
         return { id: text(item.turn_item_id), type: text(item.type), toolName: text(itemPayload.toolName) || null,
           title: text(itemPayload.title) || null, startedAt: optionalTimestamp(itemPayload.startedAt) }
       })
-      const statusValue = text(task.status)
       const baseStatus: TeamAgentRow['status'] = openRequest
         ? (/approval|permission|confirm|decision/i.test(requestKind) ? 'waiting_approval' : 'waiting_input')
         : activities.length ? 'running' : running(statusValue) ? 'thinking'
         : terminalFailure.has(statusValue) ? 'failed' : terminalCancelled.has(statusValue) ? 'cancelled' : 'done'
-      const background = backgroundActivities(provider, payloadFor)
       const teamStatus: TeamAgentRow['status'] = background.length && (baseStatus === 'done' || baseStatus === 'cancelled') ? 'background' : baseStatus
       teamAgents.push({ id: nodeForThread.get(`task:${text(task.subagent_id)}`)!, parentId: taskParent(task) ?? null,
         role: 'worker', name: text(p.title) || 'Subagent', runtime: teamRuntime(task.driver, task.provider) ?? null,

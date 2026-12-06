@@ -750,7 +750,7 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [onSelectSession])
+  }, [onSelectSession, setBoardViewMode])
   const [officeComposerOpen, setOfficeComposerOpen] = useState(false)
   const office = pane === 'office'
   const officeSnapshots = useMemo(() => sessions.flatMap(session => teamSnapshots[session.id] ? [teamSnapshots[session.id]] : []), [sessions, teamSnapshots])
@@ -862,7 +862,7 @@ export function TeamWorkspace({ widget, sessions, selectedSessionId, onSelectSes
     onSelectSession(sessionId)
     setBoardViewMode('focus')
     setBoardMenuOpen(false)
-  }, [onSelectSession])
+  }, [onSelectSession, setBoardViewMode])
   const switchToLive = () => {
     if (selectedSessionId && selectedAgentId && teamSnapshots[selectedSessionId] && isSnapshotLiveActive(teamSnapshots[selectedSessionId])) {
       setBoardLiveSelection({ sessionId: selectedSessionId, agentId: selectedAgentId })

@@ -25,8 +25,8 @@ import {
 } from '../agent-visualizer/canvas/neural-shell/types'
 import {
   ORB_RADIUS,
-  drawOrbBackdrop,
   drawOrbConstellation,
+  drawOrbConstellationBlooms,
   hitOrbConstellation,
   layoutOrbConstellation,
   type OrbConstellationScene,
@@ -34,7 +34,7 @@ import {
   type OrbWorkerBurst,
 } from './orb-constellation'
 import { startOrbAudioCapture, type OrbAudioController, type OrbAudioStatus } from './orb-audio'
-import { drawOrbPedestal, isPointInOrbPedestal } from './orb-pedestal'
+import { drawOrbPedestal, drawOrbPedestalSparks, isPointInOrbPedestal } from './orb-pedestal'
 import { drawWithOrbKeyline } from './orb-keyline'
 import { PromptBar } from '@/components/prompt/prompt-bar'
 import { canNotifyDesktop, canSendPrompts, notifyDesktop } from '@/lib/desktop-actions'
@@ -69,6 +69,11 @@ const CENTER = { x: 130, y: 108 + REPLY_SPACE }
 /** A reply stays readable for 10 minutes, then fades out so the orb does not show stale news. */
 const REPLY_MAX_AGE = 10 * 60_000
 export const ORB_REPLY_MAX_AGE = REPLY_MAX_AGE
+
+/** Whether a reply card is still visible and should capture pointer hits instead of passing clicks through. */
+export function isOrbReplyInteractive(reply: { at?: number | null } | null | undefined, nowMs = Date.now()): boolean {
+  return Boolean(reply) && (!reply!.at || nowMs - reply!.at <= ORB_REPLY_MAX_AGE)
+}
 
 export interface OrbReplyStep {
   alpha: number
@@ -615,27 +620,63 @@ export function OrbView() {
         }
 
         const audioFrame = animate && audioControllerRef.current ? audioControllerRef.current.sample(nowMs) : null
-        // Keyline halo keeps lines readable on any wallpaper; the dark glass is an opt-in (right-click > Dark backdrop).
-        if (darkBackdropRef.current) drawOrbBackdrop(ctx, graph.standby, dpr, ctx.globalAlpha)
-        drawWithOrbKeyline(ctx, ORB_SIZE, dpr, CENTER, layer => drawOrbConstellation(
-          layer,
-          graph,
-          animate ? (nowMs - startMs) / 1000 : null,
-          hoverNodeRef.current,
-          dpr,
-          tiltRef.current.x,
-          tiltRef.current.y,
-          activeBursts,
-          hoverGlowRef.current,
-          activeWorkerBursts,
-          audioFrame?.active ? audioFrame.bass : 0,
-          audioFrame?.active ? audioFrame.bands : null,
-          false,
-        ))
-        for (const pt of graph.points) {
-          lastPositionsRef.current.set(pt.agent.id, { x: pt.x, y: pt.y })
+        const timeSec = animate ? (nowMs - startMs) / 1000 : null
+        const audioBass = audioFrame?.active ? audioFrame.bass : 0
+        const audioBands = audioFrame?.active ? audioFrame.bands : null
+        if (darkBackdropRef.current) {
+          // Dark glass opt-in (right-click > Dark backdrop): direct canvas draw preserves additive blending with zero keyline passes.
+          drawOrbConstellation(
+            ctx,
+            graph,
+            timeSec,
+            hoverNodeRef.current,
+            dpr,
+            tiltRef.current.x,
+            tiltRef.current.y,
+            activeBursts,
+            hoverGlowRef.current,
+            activeWorkerBursts,
+            audioBass,
+            audioBands,
+            true,
+            true,
+          )
+          drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame, timeSec ?? 0, true)
+        } else {
+          // Draw the glass pedestal behind the keylined constellation/sparks so rising motes and front orbit layer cleanly in front of the dock.
+          drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame, timeSec ?? 0, false)
+          // Keyline halo keeps lines and sparks crisp on white/busy wallpapers; wide glow blooms draw separately so they never cast dark silhouettes.
+          drawWithOrbKeyline(ctx, ORB_SIZE, dpr, CENTER, layer => {
+            drawOrbConstellation(
+              layer,
+              graph,
+              timeSec,
+              hoverNodeRef.current,
+              dpr,
+              tiltRef.current.x,
+              tiltRef.current.y,
+              activeBursts,
+              hoverGlowRef.current,
+              activeWorkerBursts,
+              audioBass,
+              audioBands,
+              false,
+              false,
+            )
+            drawOrbPedestalSparks(layer, current, audioFrame, timeSec ?? 0, dpr, 'crisp')
+          })
+          drawOrbConstellationBlooms(ctx, graph, timeSec, hoverNodeRef.current, dpr, hoverGlowRef.current, audioBass)
+          drawOrbPedestalSparks(ctx, current, audioFrame, timeSec ?? 0, dpr, 'bloom')
         }
-        drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame, animate ? (nowMs - startMs) / 1000 : 0)
+        for (const pt of graph.points) {
+          const existing = lastPositionsRef.current.get(pt.agent.id)
+          if (existing) {
+            existing.x = pt.x
+            existing.y = pt.y
+          } else {
+            lastPositionsRef.current.set(pt.agent.id, { x: pt.x, y: pt.y })
+          }
+        }
 
         if (answer) {
           if (answer.text !== replyKey) { replyKey = answer.text; replyAlpha = 0 }
@@ -705,7 +746,7 @@ export function OrbView() {
       const x = (event.clientX - rect.left) / scaleRef.current, y = (event.clientY - rect.top) / scaleRef.current
       const dx = x - CENTER.x, dy = y - CENTER.y
       const onLabel = isPointInOrbPedestal(dx, dy, dockedBottomRef.current)
-      const onReply = Boolean(latest.current.reply) && y < REPLY_SPACE + 4 && Math.abs(dx) < 124
+      const onReply = isOrbReplyInteractive(latest.current.reply) && y < REPLY_SPACE + 4 && Math.abs(dx) < 124
       const wasHovered = replyHover.current
       replyHover.current = onReply
       if (onReply !== wasHovered) scheduleRenderRef.current?.()
@@ -799,6 +840,13 @@ export function OrbView() {
       }
       if (!drag && interactiveRef.current && !expandedRef.current) { interactiveRef.current = false; api.setInteractive(false) }
     }
+    const cancel = (event: PointerEvent) => {
+      const current = drag
+      drag = null
+      if (current?.moved) {
+        api.moveTo({ x: current.left + event.screenX - current.x, y: current.top + event.screenY - current.y, done: true })
+      }
+    }
     const open = (event: MouseEvent) => {
       if (!over(event)) return
       window.clearTimeout(clickTimer)
@@ -810,7 +858,7 @@ export function OrbView() {
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerdown', down)
     window.addEventListener('pointerup', up)
-    window.addEventListener('pointercancel', up)
+    window.addEventListener('pointercancel', cancel)
     document.addEventListener('mouseleave', leave)
     window.addEventListener('dblclick', open)
     window.addEventListener('contextmenu', menu)
@@ -819,7 +867,7 @@ export function OrbView() {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerdown', down)
       window.removeEventListener('pointerup', up)
-      window.removeEventListener('pointercancel', up)
+      window.removeEventListener('pointercancel', cancel)
       document.removeEventListener('mouseleave', leave)
       window.removeEventListener('dblclick', open)
       window.removeEventListener('contextmenu', menu)

@@ -185,6 +185,27 @@ test('a lead whose run was cancelled stays busy in the team while background com
   assert.equal((team.event.payload.team as TeamSnapshot).agents[0].status, 'background')
 })
 
+test('a cancelled native subagent with pending background commands stays busy while a failed one stays failed in both graph and team', () => {
+  const cancelledData = fixture()
+  cancelledData.runs[0].status = 'completed'
+  cancelledData.items = []
+  cancelledData.subagents.push(row({ subagent_id: 'native-cancel', thread_id: 'lead', provider_thread_id: 'p-native-cancel', status: 'cancelled', driver: 'claudeAgent' }, { title: 'Cancelled subagent' }))
+  cancelledData.providerThreads.push(row({ provider_thread_id: 'p-native-cancel', thread_id: 'lead', driver: 'claudeAgent' }, { pendingBackgroundTasks: [{ taskId: 'b1', kind: 'command' }] }))
+  const cancelledTeam = projectT3Teams(cancelledData, ['d:/project/th']).find(t => t.session.id === 't3:lead')!
+  assert.equal(cancelledTeam.session.status, 'active')
+  assert.equal((cancelledTeam.event.payload.agents as T3Row[]).at(-1)!.state, 'thinking')
+  assert.equal((cancelledTeam.event.payload.team as TeamSnapshot).agents.at(-1)!.status, 'background')
+
+  const failedData = fixture()
+  failedData.runs[0].status = 'completed'
+  failedData.items = []
+  failedData.subagents.push(row({ subagent_id: 'native-fail', thread_id: 'lead', provider_thread_id: 'p-native-fail', status: 'failed', driver: 'claudeAgent' }, { title: 'Failed subagent' }))
+  failedData.providerThreads.push(row({ provider_thread_id: 'p-native-fail', thread_id: 'lead', driver: 'claudeAgent' }, { pendingBackgroundTasks: [{ taskId: 'b2', kind: 'command' }] }))
+  const failedTeam = projectT3Teams(failedData, ['d:/project/th']).find(t => t.session.id === 't3:lead')!
+  assert.equal((failedTeam.event.payload.agents as T3Row[]).at(-1)!.state, 'error')
+  assert.equal((failedTeam.event.payload.team as TeamSnapshot).agents.at(-1)!.status, 'failed')
+})
+
 test('all-projects scope (null) takes teams from every project and names each project', () => {
   const data = fixture()
   data.projects[1].title = 'Other app'

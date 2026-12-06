@@ -418,13 +418,39 @@ function restoreMain() {
   if (settings.dock !== 'off') applyDock()
   publish()
 }
+function nearestWorkArea(rect, displays) {
+  const center = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
+  const distance = a => Math.max(a.x - center.x, 0, center.x - a.x - a.width) ** 2
+    + Math.max(a.y - center.y, 0, center.y - a.y - a.height) ** 2
+  return displays.map(display => display.workArea).reduce((nearest, a) => distance(a) < distance(nearest) ? a : nearest)
+}
+function resolveOrbStartPosition(saved, size, displays, fallbackArea) {
+  if (!saved) {
+    return {
+      x: Math.max(fallbackArea.x, fallbackArea.x + fallbackArea.width - size.width - 24),
+      y: Math.max(fallbackArea.y, fallbackArea.y + fallbackArea.height - size.height),
+    }
+  }
+  const onScreen = displays.some(({ workArea: a }) =>
+    saved.x >= a.x && saved.y >= a.y && saved.x + size.width <= a.x + a.width && saved.y + size.height <= a.y + a.height)
+  if (onScreen) return { x: saved.x, y: saved.y }
+  const area = displays.length ? nearestWorkArea({ ...saved, ...size }, displays) : fallbackArea
+  return {
+    x: Math.max(area.x, Math.min(saved.x, area.x + area.width - size.width)),
+    y: snapOrbY(saved.y, size.height, area),
+  }
+}
+const denyAllPermissions = (_contents, _permission, callback) => callback(false)
+function clearOrbSessionHandlers(session) {
+  if (!session) return
+  if (typeof session.setDisplayMediaRequestHandler === 'function') session.setDisplayMediaRequestHandler(null)
+  if (typeof session.setPermissionRequestHandler === 'function') session.setPermissionRequestHandler(denyAllPermissions)
+}
 function closeOrb() {
   if (!orbWin) return
   const closing = orbWin
   orbWin = undefined
-  if (!closing.isDestroyed() && typeof closing.webContents?.session?.setDisplayMediaRequestHandler === 'function') {
-    closing.webContents.session.setDisplayMediaRequestHandler(null)
-  }
+  if (!closing.isDestroyed()) clearOrbSessionHandlers(closing.webContents?.session)
   closing.destroy()
   restoreMain()
 }
@@ -447,10 +473,7 @@ function toggleOrb() {
   const area = screen.getDisplayMatching(win.getBounds()).workArea
   orbExpanded = false
   orbLayout = { left: 0, top: 0, panel: 'below' }
-  const saved = settings.orbPosition
-  const onScreen = saved && screen.getAllDisplays().some(({ workArea: a }) =>
-    saved.x >= a.x && saved.y >= a.y && saved.x + orbSize().width <= a.x + a.width && saved.y + orbSize().height <= a.y + a.height)
-  const position = onScreen ? saved : { x: Math.max(area.x, area.x + area.width - orbSize().width - 24), y: Math.max(area.y, area.y + area.height - orbSize().height) }
+  const position = resolveOrbStartPosition(settings.orbPosition, orbSize(), screen.getAllDisplays(), area)
   const orb = orbWin = new BrowserWindow({
     ...position, width: orbSize().width, height: orbSize().height, resizable: false, maximizable: false, minimizable: false,
     skipTaskbar: true, hasShadow: false, transparent: true, backgroundColor: '#00000000', frame: false, focusable: true,
@@ -461,21 +484,28 @@ function toggleOrb() {
   orb.setAlwaysOnTop(true, 'floating')
   orb.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   orb.webContents.on('will-navigate', (event, url) => { if (url !== `${state.url}/?orb=1`) event.preventDefault() })
-  orb.webContents.session.setPermissionRequestHandler((contents, permission, callback) => {
+  const orbSession = orb.webContents.session
+  orbSession.setPermissionRequestHandler((contents, permission, callback) => {
     const allowDisplay = permission === 'display-capture'
       && process.platform === 'win32'
       && settings.orbAudioReactive !== false
-      && Boolean(orbWin && !orbWin.isDestroyed() && contents === orbWin.webContents)
+      && Boolean(
+        orbWin
+        && !orbWin.isDestroyed()
+        && contents === orbWin.webContents
+        && orbWin.webContents.mainFrame?.url === `${state.url}/?orb=1`,
+      )
     callback(allowDisplay)
   })
-  if (typeof orb.webContents.session.setDisplayMediaRequestHandler === 'function') {
-    orb.webContents.session.setDisplayMediaRequestHandler((request, callback) => {
+  if (typeof orbSession.setDisplayMediaRequestHandler === 'function') {
+    orbSession.setDisplayMediaRequestHandler((request, callback) => {
       if (!isTrustedOrbDisplayRequest(request)) { callback({}); return }
       try { callback({ video: orbWin.webContents.mainFrame, audio: 'loopback' }) }
       catch { callback({}) }
     })
   }
   orb.on('closed', () => {
+    clearOrbSessionHandlers(orbSession)
     if (orbWin !== orb) return
     orbWin = undefined
     restoreMain()
@@ -578,12 +608,11 @@ function reclampWindows() {
   for (const window of [orbWin, settings.dock === 'off' ? win : undefined]) {
     if (!window || window.isDestroyed()) continue
     const bounds = window.getBounds()
-    if (screen.getAllDisplays().some(({ workArea: a }) => bounds.x >= a.x && bounds.y >= a.y
+    const displays = screen.getAllDisplays()
+    if (!displays.length) continue
+    if (displays.some(({ workArea: a }) => bounds.x >= a.x && bounds.y >= a.y
       && bounds.x + bounds.width <= a.x + a.width && bounds.y + bounds.height <= a.y + a.height)) continue
-    const center = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }
-    const distance = a => Math.max(a.x - center.x, 0, center.x - a.x - a.width) ** 2
-      + Math.max(a.y - center.y, 0, center.y - a.y - a.height) ** 2
-    const area = screen.getAllDisplays().map(display => display.workArea).reduce((nearest, a) => distance(a) < distance(nearest) ? a : nearest)
+    const area = nearestWorkArea(bounds, displays)
     const next = { ...bounds, x: Math.max(area.x, Math.min(bounds.x, area.x + area.width - bounds.width)),
       y: Math.max(area.y, Math.min(bounds.y, area.y + area.height - bounds.height)) }
     const orbAt = { x: next.x + orbLayout.left, y: next.y + orbLayout.top }
@@ -621,7 +650,8 @@ function registerIPC() {
       if (folder) return openFolder(folder, value)
       if (settings.runtime === ALL_T3) await stopWorker()
       settings.runtime = value
-      saveSettings(); publish()
+      try { saveSettings() } catch (error) { state.error = `Could not remember preferences: ${error.message}` }
+      publish()
       return snapshot()
     },
     'desktop:minimize': () => win.minimize(),
@@ -643,16 +673,22 @@ function registerIPC() {
     },
     'orb:move-to': value => {
       if (!value || !Number.isFinite(value.x) || !Number.isFinite(value.y) || (value.done !== undefined && typeof value.done !== 'boolean')) return
-      const { width, height } = orbWin.getBounds()
+      const { width, height } = orbExpanded ? orbWin.getBounds() : orbSize()
       const area = screen.getDisplayMatching({ x: Math.round(value.x), y: Math.round(value.y), width, height }).workArea
       const x = Math.max(area.x, Math.min(Math.round(value.x), area.x + area.width - width))
       const y = orbExpanded
         ? Math.max(area.y, Math.min(Math.round(value.y), area.y + area.height - height))
         : snapOrbY(value.y, height, area)
-      orbWin.setPosition(x, y)
+      orbWin.setBounds({ x, y, width, height })
       const nextDocked = isOrbDockedBottom()
       if (nextDocked !== orbDockedBottom) sendOrbLayout(orbExpanded)
       if (value.done === true) {
+        const actual = orbWin.getBounds()
+        if (actual.width !== width || actual.height !== height) {
+          orbWin.setResizable(true)
+          try { orbWin.setBounds({ x, y, width, height }) }
+          finally { orbWin.setResizable(false) }
+        }
         // Remember the orb itself, not the larger expanded window around it.
         settings.orbPosition = { x: x + orbLayout.left, y: y + orbLayout.top }
         try { saveSettings() } catch (error) { state.error = `Could not remember preferences: ${error.message}` }
@@ -703,7 +739,7 @@ function createWindow() {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   trackInput(win)
   win.webContents.on('will-navigate', (event, url) => { if (url !== shellURL) event.preventDefault() })
-  win.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  win.webContents.session.setPermissionRequestHandler(denyAllPermissions)
   win.on('page-title-updated', event => event.preventDefault())
   if (process.platform === 'win32') {
     appBar = require('./appbar.cjs').createAppBar(() => win.getNativeWindowHandle().readBigUInt64LE(0).toString(), onEdgeReserved, onEdgeUnavailable)

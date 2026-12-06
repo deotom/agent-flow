@@ -97,19 +97,6 @@ export function pinS(color: string, dpr: number): Sprite {
   })
 }
 
-export function darkNebulaS(dpr: number): Sprite {
-  return offscreenSprite('darkNebula', 220, 220, dpr, (g, s) => {
-    const r = s / 2
-    const gr = g.createRadialGradient(r, r, 0, r, r, r)
-    gr.addColorStop(0, 'rgba(8,10,14,0.56)')
-    gr.addColorStop(0.42, 'rgba(8,10,14,0.36)')
-    gr.addColorStop(0.72, 'rgba(8,10,14,0.12)')
-    gr.addColorStop(1, 'rgba(8,10,14,0)')
-    g.fillStyle = gr
-    g.fillRect(0, 0, s, s)
-  })
-}
-
 export function rayS(color: string, dpr: number): Sprite {
   return offscreenSprite(`ray:${color}`, 220, 220, dpr, (g, s) => {
     const c = s / 2, R = prng(42)

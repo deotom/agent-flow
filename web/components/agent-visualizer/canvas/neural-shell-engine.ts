@@ -51,7 +51,7 @@ export {
   orbitPoint3D,
 } from './neural-shell/types'
 
-export { darkNebulaS, paintNeuralBackdrop, clearNeuralSpriteCaches } from './neural-shell/sprites'
+export { paintNeuralBackdrop, clearNeuralSpriteCaches } from './neural-shell/sprites'
 
 export {
   buildShellGeometry,

@@ -126,7 +126,7 @@ test('orb preload exposes prompt invokes and fire-and-forget window actions in t
       },
     }),
   })
-  const initialLayout = { expanded: false, left: 0, top: 0, panel: 'below', scale: 0.8, dockedBottom: true, audioReactive: true }
+  const initialLayout = { expanded: false, left: 0, top: 0, panel: 'below', scale: 0.8, dockedBottom: true, audioReactive: true, darkBackdrop: true }
   for (const fn of layoutListeners) fn({}, initialLayout)
   const received = []
   const offLayout = bufferedApi.onLayout(val => received.push(val))
@@ -149,16 +149,19 @@ test('orb settings accept bounded integer coordinates, persist orbAudioReactive,
   })
   vm.runInContext(fs.readFileSync(path.resolve(__dirname, '../main.cjs'), 'utf8'), context)
   assert.equal(vm.runInContext('snapshot().orbAudioReactive', context), true)
+  assert.equal(vm.runInContext('snapshot().orbDarkBackdrop', context), false)
   for (const position of [{ x: -100000, y: 100000 }, { x: 0, y: 42 }]) {
-    fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbPosition: position, orbOpen: true, orbAudioReactive: false }))
+    fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbPosition: position, orbOpen: true, orbAudioReactive: false, orbDarkBackdrop: true }))
     const state = vm.runInContext('loadSettings(); snapshot()', context)
     assert.deepEqual({ ...state.orbPosition }, position)
     assert.equal(state.orbOpen, false)
     assert.equal(state.orbAudioReactive, false)
+    assert.equal(state.orbDarkBackdrop, true)
   }
   for (const invalidBool of ['yes', 1, null]) {
-    fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbAudioReactive: invalidBool }))
+    fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbAudioReactive: invalidBool, orbDarkBackdrop: invalidBool }))
     assert.equal(vm.runInContext('loadSettings(); snapshot().orbAudioReactive', context), true)
+    assert.equal(vm.runInContext('loadSettings(); snapshot().orbDarkBackdrop', context), false)
   }
   for (const position of [null, { x: 100001, y: 0 }, { x: 0, y: -100001 }, { x: 1.5, y: 0 }, { x: '1', y: 0 }, { x: 1 }]) {
     fs.writeFileSync(path.join(root, 'desktop-settings.json'), JSON.stringify({ orbPosition: position }))
@@ -526,6 +529,8 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   orb.destroy()
   assert.equal(invoke('state').orbOpen, false, 'Native closure restores the main window')
   assert.equal(window.hidden, false)
+  assert.equal(orb.displayMediaHandler, null, 'Native closure clears display media handler')
+  orb.permissionHandler(orb.webContents, 'display-capture', allowed => assert.equal(allowed, false))
   invoke('set-dock', 'off')
   window.setPosition(3000, 2000)
   electron.screen.emit('display-removed')
@@ -714,8 +719,22 @@ test('window actions persist pin/folder, cancel safely, isolate IPC and retire o
   const closedOrb = orb
   invoke('toggle-orb')
   assert.equal(closedOrb.displayMediaHandler, null, 'Closing orb clears display media handler')
+  closedOrb.permissionHandler(closedOrb.webContents, 'display-capture', allowed => assert.equal(allowed, false))
+
+  // Saved orbPosition clamps cleanly into a shrunk workArea (e.g., taller taskbar) instead of resetting X.
   invoke('toggle-orb')
   orb = windows.at(-1)
+  sendOrb(orb, 'move-to', { x: 640, y: 865, done: true })
+  invoke('toggle-orb')
+  const origGetAllDisplays = electron.screen.getAllDisplays
+  const origGetDisplayMatching = electron.screen.getDisplayMatching
+  electron.screen.getAllDisplays = () => [{ workArea: { x: 0, y: 0, width: 1920, height: 1020 } }]
+  electron.screen.getDisplayMatching = () => ({ scaleFactor: 1.5, workArea: { x: 0, y: 0, width: 1920, height: 1020 } })
+  invoke('toggle-orb')
+  orb = windows.at(-1)
+  assert.deepEqual(orb.getPosition(), [640, 1020 - 215], 'Shrunk workArea clamps and snaps Y while preserving user X')
+  electron.screen.getAllDisplays = origGetAllDisplays
+  electron.screen.getDisplayMatching = origGetDisplayMatching
 
   app.emit('before-quit', { preventDefault() {} })
   await new Promise(resolve => setImmediate(resolve))

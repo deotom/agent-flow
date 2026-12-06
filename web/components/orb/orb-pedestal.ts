@@ -3,7 +3,7 @@ import type { OrbAudioFrame } from './orb-audio'
 import { NEURAL_PALETTE, TAU, clamp, rgba } from '../agent-visualizer/canvas/neural-shell/types'
 import { blit, glowS, offscreenSprite, roundRectPath } from '../agent-visualizer/canvas/neural-shell/sprites'
 
-export const ORB_PEDESTAL_SPRITE_TOP = 104
+const ORB_PEDESTAL_SPRITE_TOP = 104
 const SPRITE_W = 240
 const SPRITE_H = 58
 
@@ -53,10 +53,20 @@ export function formatOrbPedestalText(overview: OrbOverview): OrbPedestalText {
 function fitTextOnCtx(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
   if (ctx.measureText(text).width <= maxWidth) return text
   const characters = Array.from(text)
-  while (characters.length > 1 && ctx.measureText(`${characters.join('')}…`).width > maxWidth) {
-    characters.pop()
+  if (characters.length <= 1) return text
+  let lo = 1
+  let hi = characters.length - 1
+  let best = 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (ctx.measureText(`${characters.slice(0, mid).join('')}…`).width <= maxWidth) {
+      best = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
   }
-  return `${characters.join('')}…`
+  return `${characters.slice(0, best).join('')}…`
 }
 
 function traceDockedSilkTab(g: CanvasRenderingContext2D, closed: boolean): void {
@@ -95,9 +105,9 @@ function pedestalSprite(color: string, dockedBottom: boolean, standby: boolean, 
 
       // Sleek translucent smoked-glass Fluent tab merging cleanly into the taskbar
       const fill = g.createLinearGradient(0, 124, 0, 162)
-      fill.addColorStop(0, 'rgba(14, 17, 20, 0.62)')
-      fill.addColorStop(0.62, 'rgba(18, 21, 24, 0.72)')
-      fill.addColorStop(1, 'rgba(22, 24, 26, 0.78)')
+      fill.addColorStop(0, 'rgba(14, 17, 20, 0.78)')
+      fill.addColorStop(0.62, 'rgba(18, 21, 24, 0.85)')
+      fill.addColorStop(1, 'rgba(22, 24, 26, 0.90)')
       traceDockedSilkTab(g, true)
       g.fillStyle = fill
       g.fill()
@@ -114,9 +124,9 @@ function pedestalSprite(color: string, dockedBottom: boolean, standby: boolean, 
     } else {
       // Closed floating translucent glass pill when dragged away from the taskbar
       const fill = g.createLinearGradient(0, 123, 0, 155)
-      fill.addColorStop(0, 'rgba(14, 17, 20, 0.62)')
-      fill.addColorStop(0.62, 'rgba(18, 21, 24, 0.72)')
-      fill.addColorStop(1, 'rgba(15, 17, 20, 0.78)')
+      fill.addColorStop(0, 'rgba(14, 17, 20, 0.78)')
+      fill.addColorStop(0.62, 'rgba(18, 21, 24, 0.85)')
+      fill.addColorStop(1, 'rgba(15, 17, 20, 0.90)')
       roundRectPath(g, -88, 123, 176, 32, 11)
       g.fillStyle = fill
       g.fill()
@@ -149,7 +159,7 @@ const hash01 = (n: number) => { const s = Math.sin(n * 12.9898 + 78.233) * 43758
  * (nothing stored between frames); deliberately sparse and dim; silence returns [].
  */
 export function orbPedestalSparks(audio: OrbAudioFrame | null, T: number): OrbSpark[] {
-  if (!audio || !(audio.active || audio.bass > 0.01) || !audio.bands.length) return []
+  if (!audio || !audio.active || !audio.bands.length) return []
   const n = audio.bands.length
   const order = [8, 6, 4, 2, 0, 1, 3, 5, 7]
   const sparks: OrbSpark[] = []
@@ -181,7 +191,7 @@ export function orbPedestalSparks(audio: OrbAudioFrame | null, T: number): OrbSp
         // Flow along the rim up one side, decelerating and fading into the Orb.
         const q = (p - RISE_SHARE) / (1 - RISE_SHARE)
         const sweep = (1 - (1 - q) * (1 - q)) * (1.1 + h2 * 0.9)
-        const theta = entry + side * sweep
+        const theta = entry - side * sweep
         x = Math.cos(theta) * rim
         y = Math.sin(theta) * rim
         alpha = 1 - q
@@ -192,6 +202,58 @@ export function orbPedestalSparks(audio: OrbAudioFrame | null, T: number): OrbSp
   }
   return sparks
 }
+
+function paintOrbPedestalSparks(
+  ctx: CanvasRenderingContext2D,
+  overview: OrbOverview,
+  sparks: readonly OrbSpark[],
+  dpr: number,
+  mode: 'full' | 'crisp' | 'bloom',
+): void {
+  if (!sparks.length) return
+  const dim = overview.alert === 'waiting' || overview.alert === 'failed' ? 0.45 : 1
+  ctx.save()
+  const baseAlpha = ctx.globalAlpha
+  if (mode === 'crisp') {
+    ctx.globalCompositeOperation = 'source-over'
+    for (const s of sparks) {
+      if (s.alpha < 0.02) continue
+      ctx.globalAlpha = Math.min(1, s.alpha * 1.15 * dim) * baseAlpha
+      ctx.fillStyle = s.color
+      ctx.beginPath()
+      ctx.arc(s.x, s.y, s.r * 0.95, 0, TAU)
+      ctx.fill()
+    }
+  } else {
+    ctx.globalCompositeOperation = 'lighter'
+    for (const s of sparks) {
+      if (s.alpha < 0.02) continue
+      blit(ctx, glowS(s.color, dpr), s.x, s.y, 8 + s.r * 5, Math.min(0.6, s.alpha * 0.7) * dim * baseAlpha)
+      if (mode === 'full') {
+        ctx.globalAlpha = Math.min(1, s.alpha * dim) * baseAlpha
+        ctx.fillStyle = s.color
+        ctx.beginPath()
+        ctx.arc(s.x, s.y, s.r * 0.6, 0, TAU)
+        ctx.fill()
+      }
+    }
+  }
+  ctx.restore()
+}
+
+/** Draw rising dock energy motes in full (direct), crisp (keyline silhouette), or bloom (additive glow) mode. */
+export function drawOrbPedestalSparks(
+  ctx: CanvasRenderingContext2D,
+  overview: OrbOverview,
+  audio: OrbAudioFrame | null,
+  timeSec: number,
+  dpr = 1,
+  mode: 'full' | 'crisp' | 'bloom' = 'full',
+): void {
+  const sparks = orbPedestalSparks(audio, timeSec)
+  paintOrbPedestalSparks(ctx, overview, sparks, dpr, mode)
+}
+
 export function drawOrbPedestal(
   ctx: CanvasRenderingContext2D,
   overview: OrbOverview,
@@ -200,6 +262,7 @@ export function drawOrbPedestal(
   dockedBottom = true,
   audio: OrbAudioFrame | null = null,
   timeSec = 0,
+  drawSparks = true,
 ): void {
   const sprite = pedestalSprite(color, dockedBottom, overview.standby, dpr)
   const { heading, detail } = formatOrbPedestalText(overview)
@@ -221,20 +284,8 @@ export function drawOrbPedestal(
   ctx.moveTo(-40, 124.5)
   ctx.lineTo(40, 124.5)
   ctx.stroke()
-  if (sparks.length) {
-    const dim = overview.alert === 'waiting' || overview.alert === 'failed' ? 0.45 : 1
-    ctx.globalCompositeOperation = 'lighter'
-    for (const s of sparks) {
-      if (s.alpha < 0.02) continue
-      blit(ctx, glowS(s.color, dpr), s.x, s.y, 8 + s.r * 5, Math.min(0.6, s.alpha * 0.7) * dim * baseAlpha)
-      ctx.globalAlpha = Math.min(1, s.alpha * dim) * baseAlpha
-      ctx.fillStyle = s.color
-      ctx.beginPath()
-      ctx.arc(s.x, s.y, s.r * 0.6, 0, TAU)
-      ctx.fill()
-    }
-    ctx.globalCompositeOperation = 'source-over'
-    ctx.globalAlpha = baseAlpha
+  if (drawSparks && sparks.length) {
+    paintOrbPedestalSparks(ctx, overview, sparks, dpr, 'full')
   }
 
   // 3. Crisp centered 2-line telemetry readout inlaid in the glass tab

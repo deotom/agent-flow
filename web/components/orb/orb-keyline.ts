@@ -7,6 +7,12 @@
 let layer: HTMLCanvasElement | null = null
 let silhouette: HTMLCanvasElement | null = null
 
+/** Clear module-level offscreen keyline buffers (used by tests when mocking canvas contexts). */
+export function clearOrbKeylineCache(): void {
+  layer = null
+  silhouette = null
+}
+
 /** Stamp offsets (device px) for the halo ring around every painted pixel. */
 export function orbKeylineOffsets(dpr: number): Array<[number, number]> {
   const o = Math.max(1, Math.round(dpr * 1.1))
@@ -43,7 +49,12 @@ export function drawWithOrbKeyline(
   g.setTransform(dpr, 0, 0, dpr, 0, 0)
   g.translate(origin.x, origin.y)
   g.globalAlpha = ctx.globalAlpha
-  paint(g)
+  g.save()
+  try {
+    paint(g)
+  } finally {
+    g.restore()
+  }
 
   s.setTransform(1, 0, 0, 1, 0, 0)
   s.globalCompositeOperation = 'source-over'
@@ -55,11 +66,15 @@ export function drawWithOrbKeyline(
   s.fillRect(0, 0, w, h)
   s.globalCompositeOperation = 'source-over'
 
+  const o = Math.max(1, Math.round(dpr * 1.1))
   ctx.save()
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.globalCompositeOperation = 'source-over'
   ctx.globalAlpha = strength
-  for (const [dx, dy] of orbKeylineOffsets(dpr)) ctx.drawImage(silhouette, dx, dy)
+  ctx.drawImage(silhouette, o, 0)
+  ctx.drawImage(silhouette, -o, 0)
+  ctx.drawImage(silhouette, 0, o)
+  ctx.drawImage(silhouette, 0, -o)
   ctx.globalAlpha = 1
   ctx.drawImage(layer, 0, 0)
   ctx.restore()

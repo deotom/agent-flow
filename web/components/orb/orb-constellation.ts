@@ -54,14 +54,15 @@ const STANDBY_ACCENT = '#7ea3b8'
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
 export const ORB_RADIUS = 110
 const SHELL_R = 68
-/** Live audio bands (low -> high) the shell resonates with; null when the mic is off or silent. */
-let resonanceBands: readonly number[] | null = null
-
-/** Shell vertices swell in latitude bands: bass at the bottom, treble at the top. */
+/** Shell vertices swell in latitude bands: bass at the bottom (uy=+1), treble at the top (uy=-1). */
 export function orbResonance(uy: number, bands: readonly number[] | null): number {
   if (!bands || !bands.length) return 0
-  const k = Math.round(clamp((uy + 1) * 0.5, 0, 1) * (bands.length - 1))
-  return clamp(bands[bands.length - 1 - k] ?? 0, 0, 1)
+  if (bands.length === 1) return clamp(bands[0] ?? 0, 0, 1)
+  const pos = (1 - clamp((uy + 1) * 0.5, 0, 1)) * (bands.length - 1)
+  const lo = Math.floor(pos)
+  const hi = Math.min(bands.length - 1, lo + 1)
+  const frac = pos - lo
+  return clamp((bands[lo] ?? 0) * (1 - frac) + (bands[hi] ?? 0) * frac, 0, 1)
 }
 const ORBIT_RX = 95
 const ORBIT_RY = 88
@@ -714,13 +715,11 @@ export function layoutOrbConstellation(
   }
 
   const resolvedCross: OrbCrossEdge[] = []
-  const resolvedCrossKeys = new Set<string>()
   for (const cl of crossLinks) {
     const from = byId.get(cl.fromId)
     const to = byId.get(cl.toId)
     if (from && to && from !== to) {
       resolvedCross.push({ from, to, kind: cl.kind })
-      resolvedCrossKeys.add(`${from.agent.sessionId}\0${to.agent.sessionId}`)
     }
   }
 
@@ -798,6 +797,7 @@ function projectScene(
   live: boolean,
   viewTiltX: number,
   viewTiltY: number,
+  audioBands: readonly number[] | null = null,
 ): void {
   const coreCount = scene.core.length
   const coreR = coreCount <= 1 ? 0 : clamp(8 + Math.sqrt(coreCount) * 3.4, 11, 22)
@@ -835,7 +835,7 @@ function projectScene(
       : scene.standby
       ? 1 + Math.sin(T * 0.75) * 0.024 + Math.sin(T * 1.1 + v.phase) * 0.012
       : 1 + Math.sin(T * (1.7 + (v.order % 5) * 0.42) + v.phase * 2.0) * 0.055 + Math.cos(T * 2.9 + v.ux * 4.2 + v.uy * 3.1) * 0.028
-    const swell = wave * (1 + orbResonance(v.uy, resonanceBands) * 0.16)
+    const swell = wave * (1 + orbResonance(v.uy, audioBands) * 0.16)
     const vx = v.ux * SHELL_R * swell
     const vy = v.uy * SHELL_R * swell
     const vz = v.uz * SHELL_R * swell
@@ -908,6 +908,7 @@ export function stepOrbConstellation(
   time: number | null,
   viewTiltX = 0,
   viewTiltY = 0,
+  audioBands: readonly number[] | null = null,
 ): void {
   if (time === null) {
     for (const pt of [...scene.points, ...scene.decorVerts]) {
@@ -924,7 +925,7 @@ export function stepOrbConstellation(
     }
     return
   }
-  projectScene(scene, time, true, viewTiltX, viewTiltY)
+  projectScene(scene, time, true, viewTiltX, viewTiltY, audioBands)
 }
 
 function projectMote(m: OrbMote, ang: number): [number, number, number] {
@@ -984,6 +985,26 @@ function drawOrbOrbitalTracks(
   ctx.setLineDash([])
 }
 
+function drawOuterWorkerBloom(
+  ctx: CanvasRenderingContext2D,
+  p: OrbPoint,
+  focus: OrbPoint | undefined,
+  baseAlpha: number,
+  dpr: number,
+): void {
+  const sameTeam = !focus || focus.agent.sessionId === p.agent.sessionId
+  const isSel = focus === p
+  const depthFade = 0.36 + ((p.z + 1) * 0.5) * 0.64
+  const dm = (isSel ? 1 : sameTeam ? 1 : 0.18) * depthFade * baseAlpha
+  const col = p.urgent || p.working ? p.statusColor : p.brandColor
+  const glowScale = p.orbitScale * (isSel ? 1.25 : 1)
+  if (isAskStatus(p.neuralStatus)) {
+    blit(ctx, glowS(NEURAL_PALETTE.ask, dpr), p.x, p.y, 44 * glowScale, 0.45 * dm)
+  } else {
+    blit(ctx, glowS(col, dpr), p.x, p.y, (p.orbitLive ? 30 : 20) * glowScale, (p.orbitLive ? 0.34 : 0.22) * dm)
+  }
+}
+
 function drawOrbOuterPass(
   ctx: CanvasRenderingContext2D,
   scene: OrbConstellationScene,
@@ -995,6 +1016,7 @@ function drawOrbOuterPass(
   hemisphere: 'back' | 'front',
   viewTiltX: number,
   viewTiltY: number,
+  includeBlooms = true,
 ): void {
   const isBack = hemisphere === 'back'
   ctx.globalCompositeOperation = 'lighter'
@@ -1073,8 +1095,10 @@ function drawOrbOuterPass(
     const ph = p.phase
 
     ctx.globalCompositeOperation = 'lighter'
+    if (includeBlooms) {
+      drawOuterWorkerBloom(ctx, p, focus, baseAlpha, dpr)
+    }
     if (isAskStatus(p.neuralStatus)) {
-      blit(ctx, glowS(NEURAL_PALETTE.ask, dpr), p.x, p.y, 44 * glowScale, 0.45 * dm)
       ctx.strokeStyle = NEURAL_PALETTE.ask
       ctx.lineWidth = 0.9
       for (let i = 0; i < 2; i++) {
@@ -1084,8 +1108,6 @@ function drawOrbOuterPass(
         ctx.arc(p.x, p.y, p.radius * p.orbitScale + q * 12, 0, TAU)
         ctx.stroke()
       }
-    } else {
-      blit(ctx, glowS(col, dpr), p.x, p.y, (p.orbitLive ? 30 : 20) * glowScale, (p.orbitLive ? 0.34 : 0.22) * dm)
     }
 
     blit(ctx, pinS(col, dpr), p.x, p.y, 14 * glowScale, 0.95 * dm)
@@ -1291,6 +1313,34 @@ function drawOrbShellHalf(
   }
 }
 
+function drawCoreLeadBloom(
+  ctx: CanvasRenderingContext2D,
+  p: OrbPoint,
+  T: number,
+  live: boolean,
+  focus: OrbPoint | undefined,
+  baseAlpha: number,
+  dpr: number,
+): void {
+  const sameTeam = !focus || focus.agent.sessionId === p.agent.sessionId
+  const isSel = focus === p
+  const dormantOrigin = p.siphonRole === 'dormant-origin' && !isSel
+  const activeCaller = p.siphonRole === 'active-caller'
+  const dm = (isSel ? 1.15 : dormantOrigin ? 0.54 : sameTeam ? 1 : 0.26) * baseAlpha
+  const sk = p.orbitScale * (isSel ? 1.25 : 1)
+  const br = live ? Math.sin(T * 1.4 + p.phase) : 0.35
+  const bCol = p.brandColor
+  blit(ctx, glowS(activeCaller ? NEURAL_PALETTE.call : p.urgent ? p.statusColor : bCol, dpr), p.x, p.y, 72 * sk * (1 + 0.05 * br), Math.min(1, 0.44 * dm))
+
+  ctx.save()
+  ctx.translate(p.x, p.y)
+  ctx.rotate(live ? T * 0.16 + p.phase : p.phase)
+  const raySz = 56 * sk * (1 + 0.04 * br)
+  ctx.globalAlpha = Math.min(1, 0.62 * dm)
+  ctx.drawImage(rayS(bCol, dpr).c, -raySz / 2, -raySz / 2, raySz, raySz)
+  ctx.restore()
+}
+
 function drawOrbCoreLeads(
   ctx: CanvasRenderingContext2D,
   scene: OrbConstellationScene,
@@ -1299,6 +1349,7 @@ function drawOrbCoreLeads(
   focus: OrbPoint | undefined,
   baseAlpha: number,
   dpr: number,
+  includeBlooms = true,
 ): void {
   const orderedCore = [...scene.core].sort((a, b) => a.z - b.z)
 
@@ -1332,15 +1383,9 @@ function drawOrbCoreLeads(
     const sCol = activeCaller ? NEURAL_PALETTE.call : p.working || p.urgent ? p.statusColor : bCol
 
     ctx.globalCompositeOperation = 'lighter'
-    blit(ctx, glowS(activeCaller ? NEURAL_PALETTE.call : p.urgent ? p.statusColor : bCol, dpr), p.x, p.y, 72 * sk * (1 + 0.05 * br), Math.min(1, 0.44 * dm))
-
-    ctx.save()
-    ctx.translate(p.x, p.y)
-    ctx.rotate(live ? T * 0.16 + p.phase : p.phase)
-    const raySz = 56 * sk * (1 + 0.04 * br)
-    ctx.globalAlpha = Math.min(1, 0.62 * dm)
-    ctx.drawImage(rayS(bCol, dpr).c, -raySz / 2, -raySz / 2, raySz, raySz)
-    ctx.restore()
+    if (includeBlooms) {
+      drawCoreLeadBloom(ctx, p, T, live, focus, baseAlpha, dpr)
+    }
 
     blit(ctx, pinS(bCol, dpr), p.x, p.y, 13 * sk, Math.min(1, 0.94 * dm))
     ctx.globalCompositeOperation = 'source-over'
@@ -1395,6 +1440,7 @@ function drawOrbCrossEdges(
   focus: OrbPoint | undefined,
   baseAlpha: number,
   dpr: number,
+  includeBlooms = true,
 ): void {
   if (!scene.crossEdges.length) return
   for (let i = 0; i < scene.crossEdges.length; i++) {
@@ -1518,7 +1564,7 @@ function drawOrbCrossEdges(
     }
 
     if (shared?.pinnedBy) {
-      blit(ctx, glowS(shared.brandColor, dpr), shared.x, shared.y, 26, 0.36 * dm)
+      if (includeBlooms) blit(ctx, glowS(shared.brandColor, dpr), shared.x, shared.y, 26, 0.36 * dm)
       blit(ctx, pinS(col, dpr), shared.x, shared.y, 15, 0.96 * dm)
       ctx.globalCompositeOperation = 'source-over'
       ctx.globalAlpha = dm
@@ -1611,7 +1657,7 @@ function drawHoverFocusCallout(
   ctx.fillText(subText, px + 8, py + 25)
 }
 
-function drawOrbStandbyCore(
+function drawStandbyCoreBloom(
   ctx: CanvasRenderingContext2D,
   T: number,
   live: boolean,
@@ -1622,8 +1668,6 @@ function drawOrbStandbyCore(
 ): void {
   const breath = live ? Math.sin(T * 0.9) : 0.25
   const bass = clamp(audioBass, 0, 1)
-
-  ctx.globalCompositeOperation = 'lighter'
   blit(
     ctx,
     glowS(STANDBY_PRIMARY, dpr),
@@ -1632,6 +1676,25 @@ function drawOrbStandbyCore(
     52 * (1 + 0.05 * breath + bass * 0.12),
     Math.min(1, (0.20 + 0.16 * hoverGlow + bass * 0.14) * baseAlpha),
   )
+}
+
+function drawOrbStandbyCore(
+  ctx: CanvasRenderingContext2D,
+  T: number,
+  live: boolean,
+  baseAlpha: number,
+  dpr: number,
+  hoverGlow: number,
+  audioBass = 0,
+  includeBlooms = true,
+): void {
+  const breath = live ? Math.sin(T * 0.9) : 0.25
+  const bass = clamp(audioBass, 0, 1)
+
+  ctx.globalCompositeOperation = 'lighter'
+  if (includeBlooms) {
+    drawStandbyCoreBloom(ctx, T, live, baseAlpha, dpr, hoverGlow, audioBass)
+  }
 
   // Outer thin aperture ring with 4 cardinal ticks
   ctx.save()
@@ -1688,6 +1751,7 @@ function drawOrbWorkerBurst(
   T: number,
   dpr: number,
   baseAlpha: number,
+  includeBlooms = true,
 ): void {
   const p = clamp(burst.p, 0, 1)
   if (p <= 0 || p >= 1) return
@@ -1758,7 +1822,7 @@ function drawOrbWorkerBurst(
     ctx.moveTo(tx, ty)
     ctx.lineTo(hx, hy)
     ctx.stroke()
-    blit(ctx, glowS(burst.accent, dpr), hx, hy, 26, (1 - p * 0.45) * 0.52 * baseAlpha)
+    if (includeBlooms) blit(ctx, glowS(burst.accent, dpr), hx, hy, 26, (1 - p * 0.45) * 0.52 * baseAlpha)
     blit(ctx, pinS(burst.accent, dpr), hx, hy, 11 - p * 3, (1 - p * 0.35) * 0.94 * baseAlpha)
     if (p >= 0.55) {
       const aq = clamp((p - 0.55) / 0.45, 0, 1)
@@ -1812,7 +1876,7 @@ function drawOrbWorkerBurst(
       ctx.stroke()
     }
     const [hx0, hy0] = pts[0]
-    blit(ctx, glowS(spriteCol, dpr), hx0, hy0, 26, 0.52 * baseAlpha)
+    if (includeBlooms) blit(ctx, glowS(spriteCol, dpr), hx0, hy0, 26, 0.52 * baseAlpha)
     blit(ctx, pinS(spriteCol, dpr), hx0, hy0, 13, 0.95 * baseAlpha)
     for (let s = 1; s <= 3; s++) {
       const [px, py] = qxy(clamp(e - 0.045 * s, 0, 1))
@@ -1822,7 +1886,7 @@ function drawOrbWorkerBurst(
   }
   if (p >= 0.72) {
     const q = clamp((p - 0.72) / 0.28, 0, 1)
-    blit(ctx, glowS(burst.color, dpr), ex, ey, 22 + q * 18, Math.sin(q * Math.PI) * 0.68 * baseAlpha)
+    if (includeBlooms) blit(ctx, glowS(burst.color, dpr), ex, ey, 22 + q * 18, Math.sin(q * Math.PI) * 0.68 * baseAlpha)
     ctx.strokeStyle = mixHex(burst.color, '#ffffff', 0.35)
     ctx.lineWidth = 1.05
     ctx.globalAlpha = 0.82 * (1 - q) * baseAlpha
@@ -1846,9 +1910,10 @@ function drawOrbLifecycleBursts(
   T: number,
   dpr: number,
   baseAlpha: number,
+  includeBlooms = true,
 ): void {
   if (workerBursts.length) {
-    for (const wb of workerBursts) drawOrbWorkerBurst(ctx, wb, scene, T, dpr, baseAlpha)
+    for (const wb of workerBursts) drawOrbWorkerBurst(ctx, wb, scene, T, dpr, baseAlpha, includeBlooms)
   }
   if (leadBursts.length) {
     for (const burst of leadBursts) {
@@ -1928,6 +1993,44 @@ function drawOrbSonar(ctx: CanvasRenderingContext2D, T: number, bass: number, ba
     }
   }
 }
+/** Paint wide atmospheric glow blooms directly onto the target canvas (kept out of the dark keyline silhouette). */
+export function drawOrbConstellationBlooms(
+  ctx: CanvasRenderingContext2D,
+  scene: OrbConstellationScene,
+  time: number | null,
+  hovered: string | null,
+  dpr = 1,
+  hoverGlow = 0,
+  audioBass = 0,
+): void {
+  const focus = hovered ? scene.byId.get(hovered) : undefined
+  const live = time !== null
+  const T = live ? time : STILL_T
+  ctx.save()
+  const baseAlpha = ctx.globalAlpha
+  ctx.globalCompositeOperation = 'lighter'
+  if (scene.standby) {
+    drawStandbyCoreBloom(ctx, T, live, baseAlpha, dpr, hoverGlow, audioBass)
+    ctx.restore()
+    return
+  }
+  for (const p of scene.core) {
+    drawCoreLeadBloom(ctx, p, T, live, focus, baseAlpha, dpr)
+  }
+  for (const p of scene.orbitWorkers) {
+    drawOuterWorkerBloom(ctx, p, focus, baseAlpha, dpr)
+  }
+  for (const edge of scene.crossEdges) {
+    const shared = edge.to.pinnedBy ? edge.to : edge.from.pinnedBy ? edge.from : null
+    if (!shared?.pinnedBy) continue
+    const sameFocus = !focus || focus === edge.from || focus === edge.to
+      || focus.agent.sessionId === edge.from.agent.sessionId || focus.agent.sessionId === edge.to.agent.sessionId
+    const dm = baseAlpha * (sameFocus ? 1 : 0.22)
+    blit(ctx, glowS(shared.brandColor, dpr), shared.x, shared.y, 26, 0.36 * dm)
+  }
+  ctx.restore()
+}
+
 export function drawOrbConstellation(
   ctx: CanvasRenderingContext2D,
   scene: OrbConstellationScene,
@@ -1942,57 +2045,52 @@ export function drawOrbConstellation(
   audioBass = 0,
   audioBands: readonly number[] | null = null,
   withBackdrop = true,
+  includeBlooms = true,
 ): void {
   const focus = hovered ? scene.byId.get(hovered) : undefined
   const live = time !== null
   const T = live ? time : STILL_T
-  resonanceBands = live ? audioBands : null
-  stepOrbConstellation(scene, time, viewTiltX, viewTiltY)
-  resonanceBands = null
+  stepOrbConstellation(scene, time, viewTiltX, viewTiltY, live ? audioBands : null)
 
   ctx.save()
   const baseAlpha = ctx.globalAlpha
 
-  // 0. Borderless radial atmospheric contrast smoke so additive web beams pop on both light and dark wallpapers
+  // 0. Optional dark glass backdrop for maximum contrast
   ctx.globalCompositeOperation = 'source-over'
   if (withBackdrop) drawOrbBackdrop(ctx, scene.standby, dpr, baseAlpha)
 
   if (scene.standby) {
     drawOrbShellHalf(ctx, scene, T, live, undefined, baseAlpha, dpr, 'back', hoverGlow)
-    drawOrbStandbyCore(ctx, T, live, baseAlpha, dpr, hoverGlow, audioBass)
+    drawOrbStandbyCore(ctx, T, live, baseAlpha, dpr, hoverGlow, audioBass, includeBlooms)
     drawOrbShellHalf(ctx, scene, T, live, undefined, baseAlpha, dpr, 'front', hoverGlow)
-    drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha)
+    drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha, includeBlooms)
     if (live) drawOrbSonar(ctx, T, audioBass, audioBands, baseAlpha)
     ctx.restore()
-    ctx.globalCompositeOperation = 'source-over'
-    ctx.globalAlpha = 1
     return
   }
 
   // 1-3. Back orbital tracks -> back outer swarm -> back geodesic shell
   drawOrbOrbitalTracks(ctx, scene, T, live, baseAlpha, 'back', viewTiltX, viewTiltY)
-  drawOrbOuterPass(ctx, scene, T, live, focus, baseAlpha, dpr, 'back', viewTiltX, viewTiltY)
+  drawOrbOuterPass(ctx, scene, T, live, focus, baseAlpha, dpr, 'back', viewTiltX, viewTiltY, includeBlooms)
   drawOrbShellHalf(ctx, scene, T, live, focus, baseAlpha, dpr, 'back', hoverGlow)
 
   // 4. Unified Multi-Lead 3D Core + cross-session tethers
-  drawOrbCoreLeads(ctx, scene, T, live, focus, baseAlpha, dpr)
+  drawOrbCoreLeads(ctx, scene, T, live, focus, baseAlpha, dpr, includeBlooms)
 
   // 5-7. Front geodesic shell -> front orbital tracks -> front outer swarm -> pinned cross-session tethers
   drawOrbShellHalf(ctx, scene, T, live, focus, baseAlpha, dpr, 'front', hoverGlow)
   drawOrbOrbitalTracks(ctx, scene, T, live, baseAlpha, 'front', viewTiltX, viewTiltY)
-  drawOrbOuterPass(ctx, scene, T, live, focus, baseAlpha, dpr, 'front', viewTiltX, viewTiltY)
-  drawOrbCrossEdges(ctx, scene, T, live, focus, baseAlpha, dpr)
+  drawOrbOuterPass(ctx, scene, T, live, focus, baseAlpha, dpr, 'front', viewTiltX, viewTiltY, includeBlooms)
+  drawOrbCrossEdges(ctx, scene, T, live, focus, baseAlpha, dpr, includeBlooms)
 
   // 8. Lead & Sub-agent start / finish / failure lifecycle bursts
-  drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha)
+  drawOrbLifecycleBursts(ctx, scene, leadBursts, workerBursts, T, dpr, baseAlpha, includeBlooms)
   if (live) drawOrbSonar(ctx, T, audioBass, audioBands, baseAlpha)
 
   // 9. Hover delegation beam + glass pill callout
   if (focus) drawHoverFocusCallout(ctx, scene, focus, baseAlpha, dpr)
 
   ctx.restore()
-  ctx.globalCompositeOperation = 'source-over'
-  ctx.globalAlpha = 1
 }
 
 function nearestHit(candidates: OrbPoint[], x: number, y: number, pad: number): OrbPoint | undefined {
