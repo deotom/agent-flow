@@ -1,8 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { ORB_MAX_DOTS, buildOrbGraph, orbOverview, orbSummary, pickOrbTeam } from '../lib/orb-model'
-import { drawOrbConstellation, drawOrbConstellationBlooms, hitOrbConstellation, layoutOrbConstellation, stepOrbConstellation, type OrbLeadBurst, type OrbWorkerBurst } from '../components/orb/orb-constellation'
-import { clearNeuralSpriteCaches } from '../components/agent-visualizer/canvas/neural-shell/sprites'
+import { drawOrbBackdrop, drawOrbConstellation, hitOrbConstellation, layoutOrbConstellation, stepOrbConstellation, type OrbLeadBurst, type OrbWorkerBurst } from '../components/orb/orb-constellation'
+import { clearNeuralSpriteCaches, deferSoftBlits, type DeferredBlit } from '../components/agent-visualizer/canvas/neural-shell/sprites'
 import { teamSnapshotsIn } from '../hooks/use-team-feed'
 import type { TeamActivity, TeamAgentRow, TeamSnapshot, TeamTaskRow } from '../lib/team-types'
 
@@ -572,23 +572,44 @@ describe('the unified Orb graph', () => {
       ]
       const audioBands = [0.9, 0.7, 0.5, 0.4, 0.3, 0.2, 0.1, 0.05, 0]
       const warmCtx = mockCtx()
-      drawOrbConstellation(warmCtx, scene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.4, workerBursts)
-      drawOrbConstellation(warmCtx, standbyScene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.2, workerBursts)
-      drawOrbConstellation(warmCtx, scene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.4, workerBursts, 0.8, audioBands, false, false)
-      drawOrbConstellationBlooms(warmCtx, scene, 1.0, null, 2, 0.4, 0.8)
-      drawOrbConstellation(warmCtx, standbyScene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.2, workerBursts, 0.8, audioBands, false, false)
-      drawOrbConstellationBlooms(warmCtx, standbyScene, 1.0, null, 2, 0.2, 0.8)
+      drawOrbConstellation(warmCtx, scene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.4, workerBursts, 0.8, audioBands, 'dark')
+      drawOrbConstellation(warmCtx, standbyScene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.2, workerBursts, 0.8, audioBands, 'dark')
+      drawOrbConstellation(warmCtx, scene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.4, workerBursts, 0.8, audioBands, 'lens')
+      drawOrbConstellation(warmCtx, standbyScene, 1.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.2, workerBursts, 0.8, audioBands, 'lens')
       liveGradients = 0
       maxShadowBlur = 0
       const ctx = mockCtx()
-      drawOrbConstellation(ctx, scene, 1.5, null, 2, 0.1, -0.1, departedLeadBursts, 0.5, workerBursts)
-      drawOrbConstellation(ctx, standbyScene, 2.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.8, workerBursts)
-      drawOrbConstellation(ctx, scene, 1.5, null, 2, 0.1, -0.1, departedLeadBursts, 0.5, workerBursts, 0.8, audioBands, false, false)
-      drawOrbConstellationBlooms(ctx, scene, 1.5, null, 2, 0.5, 0.8)
-      drawOrbConstellation(ctx, standbyScene, 2.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.8, workerBursts, 0.8, audioBands, false, false)
-      drawOrbConstellationBlooms(ctx, standbyScene, 2.0, null, 2, 0.8, 0.8)
+      ctx.globalAlpha = 0.55
+      drawOrbConstellation(ctx, scene, 1.5, null, 2, 0.1, -0.1, departedLeadBursts, 0.5, workerBursts, 0.8, audioBands, 'dark')
+      assert.equal(ctx.globalAlpha, 0.55, 'drawOrbConstellation must preserve caller globalAlpha on active scene')
+      drawOrbConstellation(ctx, standbyScene, 2.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.8, workerBursts, 0.8, audioBands, 'dark')
+      assert.equal(ctx.globalAlpha, 0.55, 'drawOrbConstellation must preserve caller globalAlpha on standby scene')
+      drawOrbConstellation(ctx, scene, 1.5, null, 2, 0.1, -0.1, departedLeadBursts, 0.5, workerBursts, 0.8, audioBands, 'lens')
+      drawOrbConstellation(ctx, standbyScene, 2.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.8, workerBursts, 0.8, audioBands, 'lens')
       assert.equal(liveGradients, 0, 'Active + Standby Orb with Lead and sub-agent bursts must allocate 0 live gradients once sprites are cached')
       assert.equal(maxShadowBlur, 0, 'Active + Standby Orb with Lead and sub-agent bursts must never set shadowBlur')
+
+      // Default (Dark backdrop off): no disc at all, and soft glows wait until after the keyline.
+      const painted: unknown[] = []
+      const recorder = mockCtx()
+      ;(recorder as unknown as { drawImage: (img: unknown) => void }).drawImage = (img: unknown) => { painted.push(img) }
+      drawOrbBackdrop(recorder, false, 2, 1, true)
+      drawOrbBackdrop(recorder, false, 2, 1, false)
+      const discs = new Set(painted)
+      painted.length = 0
+      const glows: DeferredBlit[] = []
+      deferSoftBlits(glows)
+      try {
+        drawOrbConstellation(recorder, scene, 1.5, null, 2, 0.1, -0.1, departedLeadBursts, 0.5, workerBursts, 0.8, audioBands, 'none')
+        drawOrbConstellation(recorder, standbyScene, 2.0, null, 2, 0.1, -0.1, departedLeadBursts, 0.8, workerBursts, 0.8, audioBands, 'none')
+      } finally {
+        deferSoftBlits(null)
+      }
+      assert.ok(painted.length > 0, 'the constellation still paints its lines and nodes')
+      assert.ok(!painted.some(img => discs.has(img)), 'no dark or smoked disc is painted unless Dark backdrop is on')
+      assert.ok(glows.length > 0, 'soft glows are deferred out of the keyline layer')
+      const glowImages = new Set(glows.map(g => g.s.c))
+      assert.ok(!painted.some(img => glowImages.has(img as HTMLCanvasElement)), 'deferred glows are not painted into the keyline layer')
     } finally {
       clearNeuralSpriteCaches()
       if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document

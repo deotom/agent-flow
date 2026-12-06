@@ -26,7 +26,6 @@ import {
 import {
   ORB_RADIUS,
   drawOrbConstellation,
-  drawOrbConstellationBlooms,
   hitOrbConstellation,
   layoutOrbConstellation,
   type OrbConstellationScene,
@@ -34,8 +33,9 @@ import {
   type OrbWorkerBurst,
 } from './orb-constellation'
 import { startOrbAudioCapture, type OrbAudioController, type OrbAudioStatus } from './orb-audio'
-import { drawOrbPedestal, drawOrbPedestalSparks, isPointInOrbPedestal } from './orb-pedestal'
+import { drawOrbPedestal, isPointInOrbPedestal } from './orb-pedestal'
 import { drawWithOrbKeyline } from './orb-keyline'
+import { deferSoftBlits, replayDeferredBlits, type DeferredBlit } from '@/components/agent-visualizer/canvas/neural-shell/sprites'
 import { PromptBar } from '@/components/prompt/prompt-bar'
 import { canNotifyDesktop, canSendPrompts, notifyDesktop } from '@/lib/desktop-actions'
 import { collectAttentionAlerts, createAttentionTracker, formatAttentionNotification, readAttentionNotifyEnabled } from '@/lib/attention-notify'
@@ -69,6 +69,7 @@ const CENTER = { x: 130, y: 108 + REPLY_SPACE }
 /** A reply stays readable for 10 minutes, then fades out so the orb does not show stale news. */
 const REPLY_MAX_AGE = 10 * 60_000
 export const ORB_REPLY_MAX_AGE = REPLY_MAX_AGE
+export const ORB_REPLY_REST_ALPHA = 0.78
 
 /** Whether a reply card is still visible and should capture pointer hits instead of passing clicks through. */
 export function isOrbReplyInteractive(reply: { at?: number | null } | null | undefined, nowMs = Date.now()): boolean {
@@ -91,7 +92,7 @@ export function stepOrbReplyFade(
 ): OrbReplyStep {
   if (!hasReply) return { alpha: 0, nextDelayMs: null }
   const expired = hasTimestamp && replyAgeMs > ORB_REPLY_MAX_AGE
-  const target = expired ? 0 : hovered ? 0.96 : 0.42
+  const target = expired ? 0 : hovered ? 0.96 : ORB_REPLY_REST_ALPHA
   const delta = target - currentAlpha
   if (Math.abs(delta) > 0.005) {
     const nextAlpha = currentAlpha + delta * 0.18
@@ -114,6 +115,9 @@ export function stepOrbReplyFade(
  * Like Office and Neural Shell Graph, Orb motion does not let the OS reduced-motion flag
  * (e.g. Windows "Animation effects: Off") freeze the live 3D sphere.
  */
+/** Delay that means "next display frame" (requestAnimationFrame) rather than a timer. */
+export const ORB_SMOOTH_FRAME_MS = 16
+
 export function orbAnimationDelay(
   health: 'ok' | 'stale' | 'offline',
   hidden: boolean,
@@ -125,9 +129,11 @@ export function orbAnimationDelay(
   hasAudio = false,
 ): number | null {
   if (health !== 'ok' || hidden) return null
-  if (standby && !hasWorking && !hasBursts) return hovered || hasAudio ? 45 : 110
+  // Audio motes travel ~150 px/s; anything slower than the display refresh makes them visibly step.
+  if (hasAudio) return ORB_SMOOTH_FRAME_MS
+  if (standby && !hasWorking && !hasBursts) return hovered ? 45 : 110
   const dense = pointCount > 250
-  return hasWorking || hasBursts ? (dense ? 45 : 33) : hasAudio ? 45 : (dense ? 90 : 66)
+  return hasWorking || hasBursts ? (dense ? 45 : 33) : (dense ? 90 : 66)
 }
 
 /** Hit-test an orb constellation and extract the scoped sessionId + raw agentId. */
@@ -357,18 +363,21 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, width: number, li
   return out
 }
 
-/** The lead's latest reply, faint above the sphere; `alpha` rises on hover. */
+/** The lead's latest reply, crisp smoked glass above the sphere; `alpha` rises on hover. */
 function drawReply(ctx: CanvasRenderingContext2D, reply: TeamReply, alpha: number) {
   if (alpha <= 0.01) return
   ctx.save()
   ctx.font = '11px "Segoe UI", system-ui, sans-serif'
   const lines = wrapText(ctx, reply.text, 228, 3)
-  const height = lines.length * 14 + 12, top = -CENTER.y + Math.max(2, REPLY_SPACE + 4 - height), width = 244
+  const height = lines.length * 14 + 12, top = -CENTER.y + Math.max(2, REPLY_SPACE + 1 - height), width = 244
   ctx.globalAlpha = alpha
-  ctx.fillStyle = 'rgba(20, 23, 20, 0.94)'
+  ctx.fillStyle = 'rgba(14, 17, 22, 0.94)'
   ctx.beginPath(); ctx.roundRect(-width / 2, top, width, height, 9); ctx.fill()
-  ctx.strokeStyle = 'rgba(238, 189, 118, 0.38)'; ctx.lineWidth = 1; ctx.stroke()
-  ctx.fillStyle = '#f3e8d2'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)'; ctx.lineWidth = 1; ctx.stroke()
+  ctx.strokeStyle = 'rgba(242, 198, 128, 0.62)'; ctx.lineWidth = 1.4; ctx.lineCap = 'round'
+  ctx.beginPath(); ctx.moveTo(-34, top + 0.75); ctx.lineTo(34, top + 0.75); ctx.stroke()
+  ctx.globalAlpha = Math.min(1, alpha * 1.2)
+  ctx.fillStyle = '#f6efe2'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'
   lines.forEach((line, index) => ctx.fillText(line, -width / 2 + 9, top + 13 + index * 14))
   ctx.restore()
 }
@@ -531,14 +540,16 @@ export function OrbView() {
     if (!context) return
     const ctx: CanvasRenderingContext2D = context
 
-    let dpr = 0, timer = 0, stopped = false, replyAlpha = 0, replyKey = ''
+    let dpr = 0, timer = 0, frame = 0, stopped = false, replyAlpha = 0, replyKey = ''
     let dprMedia: MediaQueryList | null = null
     const startMs = performance.now()
 
     function render() {
       if (stopped) return
       window.clearTimeout(timer)
+      window.cancelAnimationFrame(frame)
       timer = 0
+      frame = 0
       const { overview: current, scene: graph, health, reply: answer } = latest.current
       const ratio = Math.min(2, (window.devicePixelRatio || 1) * scaleRef.current)
       if (ratio !== dpr) {
@@ -623,51 +634,37 @@ export function OrbView() {
         const timeSec = animate ? (nowMs - startMs) / 1000 : null
         const audioBass = audioFrame?.active ? audioFrame.bass : 0
         const audioBands = audioFrame?.active ? audioFrame.bands : null
+        const paintConstellation = (target: CanvasRenderingContext2D, backdrop: 'dark' | 'none') => drawOrbConstellation(
+          target,
+          graph,
+          timeSec,
+          hoverNodeRef.current,
+          dpr,
+          tiltRef.current.x,
+          tiltRef.current.y,
+          activeBursts,
+          hoverGlowRef.current,
+          activeWorkerBursts,
+          audioBass,
+          audioBands,
+          backdrop,
+        )
         if (darkBackdropRef.current) {
-          // Dark glass opt-in (right-click > Dark backdrop): direct canvas draw preserves additive blending with zero keyline passes.
-          drawOrbConstellation(
-            ctx,
-            graph,
-            timeSec,
-            hoverNodeRef.current,
-            dpr,
-            tiltRef.current.x,
-            tiltRef.current.y,
-            activeBursts,
-            hoverGlowRef.current,
-            activeWorkerBursts,
-            audioBass,
-            audioBands,
-            true,
-            true,
-          )
-          drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame, timeSec ?? 0, true)
+          // Opt-in dark glass (right-click > Dark backdrop): the only mode that paints a dark disc.
+          paintConstellation(ctx, 'dark')
         } else {
-          // Draw the glass pedestal behind the keylined constellation/sparks so rising motes and front orbit layer cleanly in front of the dock.
-          drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame, timeSec ?? 0, false)
-          // Keyline halo keeps lines and sparks crisp on white/busy wallpapers; wide glow blooms draw separately so they never cast dark silhouettes.
-          drawWithOrbKeyline(ctx, ORB_SIZE, dpr, CENTER, layer => {
-            drawOrbConstellation(
-              layer,
-              graph,
-              timeSec,
-              hoverNodeRef.current,
-              dpr,
-              tiltRef.current.x,
-              tiltRef.current.y,
-              activeBursts,
-              hoverGlowRef.current,
-              activeWorkerBursts,
-              audioBass,
-              audioBands,
-              false,
-              false,
-            )
-            drawOrbPedestalSparks(layer, current, audioFrame, timeSec ?? 0, dpr, 'crisp')
-          })
-          drawOrbConstellationBlooms(ctx, graph, timeSec, hoverNodeRef.current, dpr, hoverGlowRef.current, audioBass)
-          drawOrbPedestalSparks(ctx, current, audioFrame, timeSec ?? 0, dpr, 'bloom')
+          // Default: no disc behind the Orb. A one-pixel keyline keeps lines readable on white wallpapers,
+          // and soft glows are painted after it so they never leave a grey smudge.
+          const glows: DeferredBlit[] = []
+          deferSoftBlits(glows)
+          try {
+            drawWithOrbKeyline(ctx, ORB_SIZE, dpr, CENTER, layer => paintConstellation(layer, 'none'))
+          } finally {
+            deferSoftBlits(null)
+          }
+          replayDeferredBlits(ctx, glows)
         }
+        drawOrbPedestal(ctx, current, color, dpr, dockedBottomRef.current, audioFrame, timeSec ?? 0, true)
         for (const pt of graph.points) {
           const existing = lastPositionsRef.current.get(pt.agent.id)
           if (existing) {
@@ -704,7 +701,11 @@ export function OrbView() {
       const nextDelayMs = animDelayMs !== null && replyDelayMs !== null
         ? Math.min(animDelayMs, replyDelayMs)
         : (animDelayMs ?? replyDelayMs)
-      if (nextDelayMs !== null && !document.hidden) timer = window.setTimeout(render, nextDelayMs)
+      if (nextDelayMs !== null && !document.hidden) {
+        // Display-synced frames for moving sparks; a timer would land between refreshes and judder.
+        if (nextDelayMs <= ORB_SMOOTH_FRAME_MS) frame = window.requestAnimationFrame(render)
+        else timer = window.setTimeout(render, nextDelayMs)
+      }
     }
     const scheduleRender = () => render()
     const onDprChange = () => {
@@ -727,6 +728,7 @@ export function OrbView() {
       stopped = true
       scheduleRenderRef.current = null
       window.clearTimeout(timer)
+      window.cancelAnimationFrame(frame)
       window.removeEventListener('resize', scheduleRender)
       document.removeEventListener('visibilitychange', scheduleRender)
       dprMedia?.removeEventListener?.('change', onDprChange)

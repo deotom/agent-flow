@@ -1,6 +1,6 @@
 import type { OrbOverview } from '@/lib/orb-model'
 import type { OrbAudioFrame } from './orb-audio'
-import { NEURAL_PALETTE, TAU, clamp, rgba } from '../agent-visualizer/canvas/neural-shell/types'
+import { NEURAL_PALETTE, TAU, clamp, mixHex, rgba } from '../agent-visualizer/canvas/neural-shell/types'
 import { blit, glowS, offscreenSprite, roundRectPath } from '../agent-visualizer/canvas/neural-shell/sprites'
 
 const ORB_PEDESTAL_SPRITE_TOP = 104
@@ -143,61 +143,161 @@ function pedestalSprite(color: string, dockedBottom: boolean, standby: boolean, 
 
 /** Colour per band, low -> high: warm bass, teal mids, violet/pink treble. */
 export const ORB_SPARK_COLORS = ['#ffb14a', '#ff8a5b', '#ffd36b', '#7cf0c8', '#3fd8e0', '#5fb4ff', '#8f8bff', '#c58cff', '#ff8ad8'] as const
-const SPARKS_PER_BAND = 2
+const SPARKS_PER_BAND = 1
 /** Radius of the Orb's geodesic shell (orb-constellation SHELL_R): motes enter it and run along its rim. */
 const SHELL_RIM = 68
-const RISE_SHARE = 0.28
+/** Where motes leave the dock ridge (y in Orb space). */
+const RIDGE_Y = 124
+/** Arc-length samples per curve; a few dozen points per frame, smooth to the eye. */
+const CURVE_SAMPLES = 12
 
-export interface OrbSpark { x: number; y: number; r: number; alpha: number; color: string }
+/** A drawn mote. `flare` (0..1) adds a tiny four-point twinkle; dust and glints have no tail (tx, ty = x, y). */
+export interface OrbSpark { x: number; y: number; tx: number; ty: number; r: number; alpha: number; color: string; flare?: number }
 
 /** Cheap deterministic hash in [0, 1) so every mote gets its own timing and path. */
 const hash01 = (n: number) => { const s = Math.sin(n * 12.9898 + 78.233) * 43758.5453; return s - Math.floor(s) }
 
+type Point = { x: number; y: number }
+interface Curve { p0: Point; p1: Point; p2: Point; p3: Point; lengths: number[]; length: number }
+
+function curvePoint(c: Curve, t: number): Point {
+  const u = 1 - t, a = u * u * u, b = 3 * u * u * t, d = 3 * u * t * t, e = t * t * t
+  return { x: a * c.p0.x + b * c.p1.x + d * c.p2.x + e * c.p3.x, y: a * c.p0.y + b * c.p1.y + d * c.p2.y + e * c.p3.y }
+}
+function makeCurve(p0: Point, p1: Point, p2: Point, p3: Point): Curve {
+  const c: Curve = { p0, p1, p2, p3, lengths: [0], length: 0 }
+  let prev = p0
+  for (let i = 1; i <= CURVE_SAMPLES; i++) {
+    const pt = curvePoint(c, i / CURVE_SAMPLES)
+    c.lengths.push(c.lengths[i - 1] + Math.hypot(pt.x - prev.x, pt.y - prev.y))
+    prev = pt
+  }
+  c.length = c.lengths[CURVE_SAMPLES]
+  return c
+}
+/** The point `d` along the curve (by distance, so speed stays even along it). */
+function curveAt(c: Curve, d: number): Point {
+  let i = 1
+  while (i < CURVE_SAMPLES && c.lengths[i] < d) i++
+  const span = c.lengths[i] - c.lengths[i - 1] || 1
+  return curvePoint(c, clamp((i - 1 + (d - c.lengths[i - 1]) / span) / CURVE_SAMPLES, 0, 1))
+}
+
 /**
- * Energy motes: each one shoots up from the dock ridge, enters the bottom of the Orb's shell and then
- * flows along the rim up one side, fading as it becomes part of the Orb. Pure function of time
- * (nothing stored between frames); deliberately sparse and dim; silence returns [].
+ * Rim runner: a curve that leaves the ridge straight up and meets the glass edge along the edge's own direction,
+ * then runs round the edge. The join keeps direction and speed, so there is no stop and no sideways snap.
+ */
+interface RimPath { rise: Curve; entry: number; side: number; rim: number }
+function rimPath(x0: number, side: number, lift: number, rim: number): RimPath {
+  // Entry partway up the edge, where it already heads outward and up, so the bend from the vertical rise is gentle.
+  const entry = Math.PI / 2 - side * lift
+  const p3 = { x: Math.cos(entry) * rim, y: Math.sin(entry) * rim }
+  const tx = side * Math.sin(entry), ty = -side * Math.cos(entry)
+  const chord = Math.hypot(p3.x - x0, p3.y - RIDGE_Y)
+  // Keep the second handle on the mote's own side of x = 0, so the rise never crosses the middle.
+  const k2 = Math.min(chord * 0.42, Math.abs(p3.x) / Math.max(0.2, Math.abs(tx)) * 0.85)
+  return { rise: makeCurve({ x: x0, y: RIDGE_Y }, { x: x0, y: RIDGE_Y - chord * 0.38 }, { x: p3.x - tx * k2, y: p3.y - ty * k2 }, p3), entry, side, rim }
+}
+function rimAt(path: RimPath, d: number): Point & { theta: number | null } {
+  if (d < path.rise.length) return { ...curveAt(path.rise, Math.max(0, d)), theta: null }
+  const theta = path.entry - path.side * ((d - path.rise.length) / path.rim)
+  return { x: Math.cos(theta) * path.rim, y: Math.sin(theta) * path.rim, theta }
+}
+
+/** Sonar tempo: a ring leaves the shell whenever T * ORB_SONAR_RATE is a whole number (see orbSonarRings). */
+export const ORB_SONAR_RATE = 1.7
+/** How hard each sonar pulse pushes the rim runners. Kept gentle: a strong surge twice a second reads as stutter. */
+const PULSE_SURGE = 0.16
+/** Share of a lap a rim runner travels round the glass edge over its life. */
+const RIM_LAPS = 0.82
+/** Share of a mote's life spent scattering into dust. */
+const DISSOLVE_SHARE = 0.30
+/** Dust grains per mote: offsets along the rim (radians) and sideways drift (px). */
+const DUST = [[-0.28, 2.0], [-0.12, -1.4], [0.10, 1.1], [0.24, -2.0]] as const
+/** Glints a rim runner leaves behind it (seconds behind the head). */
+const GLINTS = [0.14, 0.30, 0.48] as const
+
+/** Distance factor travelled `t` seconds after leaving the dock at `spawnT`; speed peaks as each sonar ring launches. */
+function pulsedTravel(spawnT: number, t: number): number {
+  const w = TAU * ORB_SONAR_RATE
+  return t + PULSE_SURGE * (Math.sin(w * (spawnT + t)) - Math.sin(w * spawnT)) / w
+}
+/** A smooth twinkle per mote: never random flicker, so it shimmers instead of strobing. */
+const twinkle = (T: number, phase: number, rate: number) => 0.5 + 0.5 * Math.sin(TAU * (T * rate + phase))
+
+/**
+ * Energy motes from the dock: all curve smoothly onto the Orb's glass edge and orbit along it with the
+ * sonar pulse, twinkling with subtle glints before scattering into fine dust along the rim.
+ * Pure function of time (nothing stored between frames); silence returns [].
  */
 export function orbPedestalSparks(audio: OrbAudioFrame | null, T: number): OrbSpark[] {
   if (!audio || !audio.active || !audio.bands.length) return []
   const n = audio.bands.length
   const order = [8, 6, 4, 2, 0, 1, 3, 5, 7]
   const sparks: OrbSpark[] = []
+  const beat = 0.5 + 0.5 * Math.cos(TAU * ORB_SONAR_RATE * T)
   for (let lane = 0; lane < n; lane++) {
     const band = Math.min(order[lane] ?? lane, n - 1)
     const level = clamp(audio.bands[band] ?? 0, 0, 1)
-    // Level only sets brightness; skipping lanes or tying speed to it made motes pop and jump between frames.
+    // Level only sets brightness and size; skipping lanes or tying speed to it made motes pop and jump between frames.
     if (level < 0.02) continue
     const laneX = (lane - (n - 1) / 2) * 7
+    const color = ORB_SPARK_COLORS[band % ORB_SPARK_COLORS.length]
+    const glow = clamp((level - 0.02) / 0.22, 0, 1)
+    const r = 1.15 + level * 0.5
     for (let k = 0; k < SPARKS_PER_BAND; k++) {
       const id = band * 17 + k * 5 + 1
       const h1 = hash01(id), h2 = hash01(id + 0.5)
-      const life = T * (0.32 + h1 * 0.14) + h2
+      const rate = 0.28 + h1 * 0.12
+      const duration = 1 / rate
+      const life = T * rate + h2
       const p = life - Math.floor(life)
-      const spawn = hash01(id + Math.floor(life) * 3.1)
+      const age = p * duration
+      const spawnT = T - age
+      const cycle = Math.floor(life)
+      const spawn = hash01(id + cycle * 3.1)
       const x0 = laneX + (spawn - 0.5) * 8
       const side = x0 === 0 ? (spawn < 0.5 ? -1 : 1) : Math.sign(x0)
-      const entry = Math.PI / 2 - side * (0.12 + Math.min(0.5, Math.abs(x0) / 60))
-      const rim = SHELL_RIM * (0.94 + h1 * 0.08)
-      let x: number, y: number, alpha: number
-      if (p < RISE_SHARE) {
-        // Quick rise from the ridge to the entry point at the bottom of the shell.
-        const q = p / RISE_SHARE
-        const e = q * q * (3 - 2 * q)
-        x = x0 + (Math.cos(entry) * rim - x0) * e
-        y = 124 + (Math.sin(entry) * rim - 124) * e
-        alpha = Math.min(1, q * 2.5)
-      } else {
-        // Flow along the rim up one side, decelerating and fading into the Orb.
-        const q = (p - RISE_SHARE) / (1 - RISE_SHARE)
-        const sweep = (1 - (1 - q) * (1 - q)) * (1.1 + h2 * 0.9)
-        const theta = entry - side * sweep
-        x = Math.cos(theta) * rim
-        y = Math.sin(theta) * rim
-        alpha = 1 - q
+      const rim = SHELL_RIM * (0.96 + h1 * 0.06)
+      const fadeIn = Math.min(1, age / 0.25)
+      const dissolve = clamp((p - (1 - DISSOLVE_SHARE)) / DISSOLVE_SHARE, 0, 1)
+      const melt = dissolve * dissolve * (3 - 2 * dissolve)
+      const shimmer = twinkle(T, h2 + k * 0.37, 2.4 + h1 * 2.0)
+      const base = clamp(fadeIn * glow * (0.48 + level * 0.52) * (0.65 + 0.20 * beat + 0.15 * shimmer), 0, 1)
+      const scatter = base * Math.sin(Math.PI * Math.min(1, dissolve * 1.15)) * 0.72
+
+      // Rim runner: rise, curve onto the glass edge and run round it with the sonar pulse.
+      const lift = 0.34 + Math.min(0.42, Math.abs(x0) / 60)
+      const path = rimPath(x0, side, lift, rim)
+      const speed = (path.rise.length + rim * TAU * RIM_LAPS) / duration
+      const at = (seconds: number) => rimAt(path, speed * pulsedTravel(spawnT, Math.max(0, seconds)))
+      const head = at(age)
+      const tail = at(age - 0.065)
+      const glintGate = twinkle(T, h1 * 1.7 + 0.2, 0.55)
+      const rawFlare = head.theta !== null && shimmer > 0.87 && glintGate > 0.55
+        ? (shimmer - 0.87) / 0.13
+        : 0
+      const flare = rawFlare * rawFlare * (1 - melt)
+      sparks.push({ x: head.x, y: head.y, tx: tail.x, ty: tail.y, r: r * (1 - 0.5 * melt), alpha: base * (1 - melt), color, flare })
+      // Glints left on the glass behind the runner, each twinkling on its own beat and fading with distance.
+      for (let g = 0; g < GLINTS.length; g++) {
+        const behind = age - GLINTS[g]
+        if (behind <= 0) break
+        const spot = at(behind)
+        if (spot.theta === null) break
+        const tw = twinkle(T, h1 + g * 0.41, 4 + g * 1.3)
+        sparks.push({ x: spot.x, y: spot.y, tx: spot.x, ty: spot.y, r: r * (0.44 - g * 0.08), alpha: base * (1 - melt) * (0.48 - g * 0.12) * (0.3 + 0.7 * tw), color })
       }
-      const glow = clamp((level - 0.02) / 0.3, 0, 1)
-      sparks.push({ x, y, r: 1.2, alpha: alpha * glow * (0.3 + level * 0.45), color: ORB_SPARK_COLORS[band % ORB_SPARK_COLORS.length] })
+      if (head.theta !== null && dissolve > 0) {
+        // Dust: grains drift apart along the edge around the head, then fade out together.
+        for (let g = 0; g < DUST.length; g++) {
+          const [along, drift] = DUST[g]
+          const theta = head.theta - side * along * melt * (0.8 + hash01(id + g) * 0.4)
+          const radius = rim + drift * melt
+          const x = Math.cos(theta) * radius, y = Math.sin(theta) * radius
+          sparks.push({ x, y, tx: x, ty: y, r: r * (0.46 - 0.18 * melt), alpha: scatter * (0.6 + 0.4 * twinkle(T, g * 0.29 + h2, 5)), color })
+        }
+      }
     }
   }
   return sparks
@@ -208,50 +308,68 @@ function paintOrbPedestalSparks(
   overview: OrbOverview,
   sparks: readonly OrbSpark[],
   dpr: number,
-  mode: 'full' | 'crisp' | 'bloom',
 ): void {
   if (!sparks.length) return
   const dim = overview.alert === 'waiting' || overview.alert === 'failed' ? 0.45 : 1
   ctx.save()
   const baseAlpha = ctx.globalAlpha
-  if (mode === 'crisp') {
+  for (const s of sparks) {
+    if (s.alpha < 0.02) continue
+    const da = dim * baseAlpha
+    const moving = s.tx !== s.x || s.ty !== s.y
     ctx.globalCompositeOperation = 'source-over'
-    for (const s of sparks) {
-      if (s.alpha < 0.02) continue
-      ctx.globalAlpha = Math.min(1, s.alpha * 1.15 * dim) * baseAlpha
-      ctx.fillStyle = s.color
-      ctx.beginPath()
-      ctx.arc(s.x, s.y, s.r * 0.95, 0, TAU)
-      ctx.fill()
-    }
-  } else {
-    ctx.globalCompositeOperation = 'lighter'
-    for (const s of sparks) {
-      if (s.alpha < 0.02) continue
-      blit(ctx, glowS(s.color, dpr), s.x, s.y, 8 + s.r * 5, Math.min(0.6, s.alpha * 0.7) * dim * baseAlpha)
-      if (mode === 'full') {
-        ctx.globalAlpha = Math.min(1, s.alpha * dim) * baseAlpha
+    if (moving) {
+      const dx = s.x - s.tx, dy = s.y - s.ty
+      const dist = Math.hypot(dx, dy)
+      if (dist > 0.25) {
+        const hw = s.r * 0.56
+        const nx = (-dy / dist) * hw, ny = (dx / dist) * hw
         ctx.fillStyle = s.color
+        ctx.globalAlpha = Math.min(0.68, s.alpha * 0.46) * da
         ctx.beginPath()
-        ctx.arc(s.x, s.y, s.r * 0.6, 0, TAU)
+        ctx.moveTo(s.tx, s.ty)
+        ctx.lineTo(s.x + nx, s.y + ny)
+        ctx.lineTo(s.x - nx, s.y - ny)
+        ctx.closePath()
         ctx.fill()
       }
     }
+
+    ctx.fillStyle = s.color
+    ctx.globalAlpha = Math.min(1, s.alpha * 1.05) * da
+    ctx.beginPath()
+    ctx.arc(s.x, s.y, s.r, 0, TAU)
+    ctx.fill()
+
+    ctx.fillStyle = mixHex(s.color, '#ffffff', 0.55)
+    ctx.globalAlpha = Math.min(1, s.alpha * 1.15) * da
+    ctx.beginPath()
+    ctx.arc(s.x, s.y, s.r * 0.48, 0, TAU)
+    ctx.fill()
+
+    ctx.globalCompositeOperation = 'lighter'
+    // Heads glow softly; glints and dust only a little, so the trail reads as fine sparkle rather than a smear.
+    blit(ctx, glowS(s.color, dpr), s.x, s.y, moving ? 8 + s.r * 5 : 4.5 + s.r * 3.5, Math.min(0.68, s.alpha * (moving ? 0.75 : 0.5)) * da)
+    if (s.flare && s.flare > 0.04) {
+      // Rare tapered four-point diamond star twinkle, brightest at the centre.
+      const len = s.r * (1.7 + 2.0 * s.flare)
+      const v = Math.max(0.28, s.r * 0.22)
+      ctx.fillStyle = mixHex(s.color, '#ffffff', 0.72)
+      ctx.globalAlpha = Math.min(0.72, s.alpha * s.flare * 0.75) * da
+      ctx.beginPath()
+      ctx.moveTo(s.x, s.y - len)
+      ctx.lineTo(s.x + v, s.y - v)
+      ctx.lineTo(s.x + len, s.y)
+      ctx.lineTo(s.x + v, s.y + v)
+      ctx.lineTo(s.x, s.y + len)
+      ctx.lineTo(s.x - v, s.y + v)
+      ctx.lineTo(s.x - len, s.y)
+      ctx.lineTo(s.x - v, s.y - v)
+      ctx.closePath()
+      ctx.fill()
+    }
   }
   ctx.restore()
-}
-
-/** Draw rising dock energy motes in full (direct), crisp (keyline silhouette), or bloom (additive glow) mode. */
-export function drawOrbPedestalSparks(
-  ctx: CanvasRenderingContext2D,
-  overview: OrbOverview,
-  audio: OrbAudioFrame | null,
-  timeSec: number,
-  dpr = 1,
-  mode: 'full' | 'crisp' | 'bloom' = 'full',
-): void {
-  const sparks = orbPedestalSparks(audio, timeSec)
-  paintOrbPedestalSparks(ctx, overview, sparks, dpr, mode)
 }
 
 export function drawOrbPedestal(
@@ -285,7 +403,7 @@ export function drawOrbPedestal(
   ctx.lineTo(40, 124.5)
   ctx.stroke()
   if (drawSparks && sparks.length) {
-    paintOrbPedestalSparks(ctx, overview, sparks, dpr, 'full')
+    paintOrbPedestalSparks(ctx, overview, sparks, dpr)
   }
 
   // 3. Crisp centered 2-line telemetry readout inlaid in the glass tab

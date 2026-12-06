@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import {it} from 'node:test'
+const clampUnit=(v:number)=>Math.max(-1,Math.min(1,v))
 import type { TeamSnapshot } from '../lib/team-types'
 const previousCss=require.extensions['.css']
 require.extensions['.css']=()=>{}
-const { ORB_REPLY_MAX_AGE, collectOrbLifecycleBursts, isOrbReplyInteractive, orbAnimationDelay, resolveOrbHitTarget, stepOrbReplyFade } = require('../components/orb/orb-view') as typeof import('../components/orb/orb-view')
-const { layoutOrbConstellation, orbResonance, orbSonarRings } = require('../components/orb/orb-constellation') as typeof import('../components/orb/orb-constellation')
+const { ORB_REPLY_MAX_AGE, ORB_REPLY_REST_ALPHA, collectOrbLifecycleBursts, isOrbReplyInteractive, orbAnimationDelay, resolveOrbHitTarget, stepOrbReplyFade } = require('../components/orb/orb-view') as typeof import('../components/orb/orb-view')
+const { drawOrbBackdrop, layoutOrbConstellation, orbResonance, orbSonarRings } = require('../components/orb/orb-constellation') as typeof import('../components/orb/orb-constellation')
 const {
   ORB_AUDIO_BAND_COUNT,
   ORB_AUDIO_SILENCE_MS,
@@ -15,8 +16,7 @@ const {
   startOrbAudioCapture,
   stepOrbAudioMeter,
 } = require('../components/orb/orb-audio') as typeof import('../components/orb/orb-audio')
-const { drawOrbPedestal, drawOrbPedestalSparks, isPointInOrbPedestal, orbPedestalSparks, ORB_SPARK_COLORS } = require('../components/orb/orb-pedestal') as typeof import('../components/orb/orb-pedestal')
-const { clearOrbKeylineCache, drawWithOrbKeyline, orbKeylineOffsets } = require('../components/orb/orb-keyline') as typeof import('../components/orb/orb-keyline')
+const { drawOrbPedestal, isPointInOrbPedestal, orbPedestalSparks, ORB_SPARK_COLORS } = require('../components/orb/orb-pedestal') as typeof import('../components/orb/orb-pedestal')
 const { clearNeuralSpriteCaches } = require('../components/agent-visualizer/canvas/neural-shell/sprites') as typeof import('../components/agent-visualizer/canvas/neural-shell/sprites')
 const { orbOverview } = require('../lib/orb-model') as typeof import('../lib/orb-model')
 if(previousCss)require.extensions['.css']=previousCss
@@ -27,18 +27,18 @@ it('steps orb reply fade to rest without a continuous idle timer', () => {
   assert.deepEqual(idle, { alpha: 0, nextDelayMs: null })
 
   const easing = stepOrbReplyFade(0, true, 1000, false, 'ok')
-  assert.ok(easing.alpha > 0 && easing.alpha < 0.42)
+  assert.ok(easing.alpha > 0 && easing.alpha < ORB_REPLY_REST_ALPHA)
   assert.equal(easing.nextDelayMs, 66)
 
   const staleEasing = stepOrbReplyFade(0, true, 1000, false, 'stale')
   assert.equal(staleEasing.nextDelayMs, 125)
 
-  const settled = stepOrbReplyFade(0.42, true, 1000, false, 'ok')
-  assert.equal(settled.alpha, 0.42)
+  const settled = stepOrbReplyFade(ORB_REPLY_REST_ALPHA, true, 1000, false, 'ok')
+  assert.equal(settled.alpha, ORB_REPLY_REST_ALPHA)
   assert.equal(settled.nextDelayMs, ORB_REPLY_MAX_AGE - 1000 + 50)
 
-  const hovered = stepOrbReplyFade(0.42, true, 1000, true, 'ok')
-  assert.ok(hovered.alpha > 0.42 && hovered.alpha < 0.96)
+  const hovered = stepOrbReplyFade(ORB_REPLY_REST_ALPHA, true, 1000, true, 'ok')
+  assert.ok(hovered.alpha > ORB_REPLY_REST_ALPHA && hovered.alpha < 0.96)
   assert.equal(hovered.nextDelayMs, 66)
 
   const snappedExpired = stepOrbReplyFade(0.002, true, ORB_REPLY_MAX_AGE + 100, false, 'ok')
@@ -50,12 +50,12 @@ it('schedules live orb animation by health, visibility, workload, standby, hover
   assert.equal(orbAnimationDelay('ok', false, false, true, 40), 33)
   assert.equal(orbAnimationDelay('ok', false, true, false, 300), 45)
   assert.equal(orbAnimationDelay('ok', false, false, false, 40), 66)
-  assert.equal(orbAnimationDelay('ok', false, false, false, 40, false, false, true), 45)
+  assert.equal(orbAnimationDelay('ok', false, false, false, 40, false, false, true), 16, 'audio motes render every display frame')
   assert.equal(orbAnimationDelay('ok', false, false, false, 300), 90)
-  assert.equal(orbAnimationDelay('ok', false, false, false, 300, false, false, true), 45)
+  assert.equal(orbAnimationDelay('ok', false, false, false, 300, false, false, true), 16)
   assert.equal(orbAnimationDelay('ok', false, false, false, 24, true, false), 110)
   assert.equal(orbAnimationDelay('ok', false, false, false, 24, true, true), 45)
-  assert.equal(orbAnimationDelay('ok', false, false, false, 24, true, false, true), 45)
+  assert.equal(orbAnimationDelay('ok', false, false, false, 24, true, false, true), 16, 'standby motes are smooth too')
   assert.equal(orbAnimationDelay('ok', false, false, true, 24, true, false), 33)
   assert.equal(orbAnimationDelay('ok', true, true, false, 40), null)
   assert.equal(orbAnimationDelay('stale', false, true, false, 40), null)
@@ -348,15 +348,15 @@ it('renders docked and floating Silk Glass Dock pedestals with 0 live per-frame 
   }
   try {
     const warmCtx = mockCtx()
-    for (const audio of [silentAudio, activeAudio]) {
-      for (const docked of [true, false]) {
-        drawOrbPedestal(warmCtx, standbyOver, '#9cb4a8', 2, docked, audio, 1.7, true)
-        drawOrbPedestal(warmCtx, liveOver, '#3fd8e0', 2, docked, audio, 1.7, false)
-        drawOrbPedestal(warmCtx, alertOver, '#ffae42', 2, docked, audio, 1.7, true)
+    for (const warmT of [1.4, 1.7]) {
+      for (const audio of [silentAudio, activeAudio]) {
+        for (const docked of [true, false]) {
+          drawOrbPedestal(warmCtx, standbyOver, '#9cb4a8', 2, docked, audio, warmT, true)
+          drawOrbPedestal(warmCtx, liveOver, '#3fd8e0', 2, docked, audio, warmT, false)
+          drawOrbPedestal(warmCtx, alertOver, '#ffae42', 2, docked, audio, warmT, true)
+        }
       }
     }
-    drawOrbPedestalSparks(warmCtx, liveOver, activeAudio, 1.7, 2, 'crisp')
-    drawOrbPedestalSparks(warmCtx, liveOver, activeAudio, 1.7, 2, 'bloom')
     liveGradients = 0
     maxShadowBlur = 0
     const ctx = mockCtx()
@@ -367,8 +367,6 @@ it('renders docked and floating Silk Glass Dock pedestals with 0 live per-frame 
         drawOrbPedestal(ctx, alertOver, '#ffae42', 2, docked, audio, 1.9, true)
       }
     }
-    drawOrbPedestalSparks(ctx, liveOver, activeAudio, 1.9, 2, 'crisp')
-    drawOrbPedestalSparks(ctx, liveOver, activeAudio, 1.9, 2, 'bloom')
     assert.equal(liveGradients, 0, 'drawOrbPedestal must allocate 0 live per-frame gradients once sprites are cached')
     assert.equal(maxShadowBlur, 0, 'drawOrbPedestal must never set shadowBlur')
   } finally {
@@ -392,105 +390,140 @@ it('resonates the Orb itself with audio: latitude bands, bass sonar and rising r
   assert.deepEqual(orbPedestalSparks(null, 1), [])
   assert.deepEqual(orbPedestalSparks({ bands, bass: 0, energy: 0, active: false }, 1), [], 'silence: no sparks, calm hairline only')
   const sparks = orbPedestalSparks({ bands, bass: 0.6, energy: 0.4, active: true }, 1.7)
-  assert.ok(sparks.length >= 6 && sparks.length <= 18)
+  assert.ok(sparks.length >= 6 && sparks.length <= 9 * 8, 'one rim mote per band, each with at most three glints and four dust grains')
   for (const s of sparks) {
     assert.ok(s.y <= 124 && s.y >= -80 && Math.abs(s.x) <= 80, 'motes rise from the ridge and flow along the Orb rim')
+    assert.ok(s.ty <= 124 && s.ty >= -80 && Math.abs(s.tx) <= 80, 'mote tail stays within the rise and shell rim path')
     assert.ok(s.alpha >= 0 && s.alpha <= 1)
     assert.ok((ORB_SPARK_COLORS as readonly string[]).includes(s.color))
   }
   assert.ok(new Set(sparks.map(s => s.color)).size >= 5, 'several frequency colours at once')
   const louder = orbPedestalSparks({ bands: bands.map(b => Math.min(1, b * 1.6)), bass: 0.9, energy: 0.6, active: true }, 1.7)
-  assert.deepEqual(louder.map(s => [s.x, s.y]), sparks.map(s => [s.x, s.y]), 'loudness changes brightness only, never position (no jumping)')
+  assert.deepEqual(louder.map(s => [s.x, s.y]), sparks.map(s => [s.x, s.y]), 'loudness changes brightness and size only, never position (no jumping)')
+  assert.deepEqual(louder.map(s => [s.tx, s.ty]), sparks.map(s => [s.tx, s.ty]), 'loudness changes brightness and size only, never tail position')
   const later = orbPedestalSparks({ bands, bass: 0.6, energy: 0.4, active: true }, 1.9)
   assert.notDeepEqual(later.map(s => s.y), sparks.map(s => s.y), 'sparks move over time')
 
-  // Side consistency: sparks entering from the left or right dock lane sweep up their own side without crossing x = 0.
+  // Smooth flight: one mote's head never stops dead or snaps sideways as it turns onto the rim.
+  const solo = [0, 0, 0, 0, 0.9, 0, 0, 0, 0]
+  const heads = (t: number) => orbPedestalSparks({ bands: solo, bass: 0.5, energy: 0.3, active: true }, t).filter(s => s.tx !== s.x || s.ty !== s.y)
+  let prev: { x: number; y: number } | null = null, prevV: { x: number; y: number } | null = null
+  let checked = 0
+  for (let t = 3; t < 9; t += 1 / 240) {
+    const head = heads(t)[0]
+    if (!head) { prev = prevV = null; continue }
+    if (prev && Math.hypot(head.x - prev.x, head.y - prev.y) > 8) { prev = head; prevV = null; continue } // respawned at the dock
+    const v = prev ? { x: head.x - prev.x, y: head.y - prev.y } : null
+    if (v && prevV) {
+      const a = Math.hypot(v.x, v.y), b = Math.hypot(prevV.x, prevV.y)
+      if (a > 1e-3 && b > 1e-3 && head.alpha > 0.05) {
+        const turn = Math.acos(clampUnit((v.x * prevV.x + v.y * prevV.y) / (a * b)))
+        assert.ok(turn < 0.12, `mote turns smoothly (turned ${turn.toFixed(3)} rad in one frame at t=${t.toFixed(3)})`)
+        assert.ok(a / b > 0.85 && a / b < 1.18, `mote speed changes smoothly (ratio ${(a / b).toFixed(3)} at t=${t.toFixed(3)})`)
+        checked++
+      }
+    }
+    prev = head; prevV = v
+  }
+  assert.ok(checked > 600, 'checked a long stretch of flight')
+  // Rim-only: no motes, glints, or dust ever enter the interior of the Orb; rare star flares still twinkle along the rim.
+  const allLoud = [0.9, 0.8, 0.8, 0.7, 0.9, 0.7, 0.8, 0.8, 0.9]
+  for (let t = 3; t < 12; t += 0.05) {
+    for (const s of orbPedestalSparks({ bands: allLoud, bass: 0.7, energy: 0.5, active: true }, t)) {
+      assert.ok(Math.hypot(s.x, s.y) > 62, `no interior flakes: spark at (${s.x.toFixed(1)}, ${s.y.toFixed(1)}) entered Orb interior`)
+    }
+  }
+  let headCount = 0, onEdge = 0, inside = 0, flares = 0
+  for (let t = 3; t < 12; t += 0.05) {
+    for (const s of orbPedestalSparks({ bands: solo, bass: 0.5, energy: 0.3, active: true }, t)) {
+      if (s.tx !== s.x || s.ty !== s.y) headCount++
+      if (s.flare) { assert.ok(s.flare > 0 && s.flare <= 1); flares++ }
+      if (s.tx !== s.x || s.ty !== s.y) continue
+      const d = Math.hypot(s.x, s.y)
+      assert.ok(d < 74, 'glints and dust stay within the Orb rim')
+      if (d > 62) onEdge++
+      else inside++
+    }
+  }
+  assert.ok(onEdge > 0, 'motes leave glints and dust along the glass edge')
+  assert.equal(inside, 0, 'all glints and dust stay on the glass rim with zero interior flakes')
+  assert.ok(flares > 0 && flares < headCount * 0.25, 'motes twinkle with rare star flares')
+
+  // Side consistency: sparks leave the dock and rise on their own lane's side (rim runners may then circle the Orb).
   const leftOnly = [0, 0, 0, 0, 0, 0, 0, 0, 0.9]
   const rightOnly = [0, 0, 0, 0, 0, 0, 0, 0.9, 0]
-  for (const t of [1.0, 1.4, 1.8, 2.2, 2.6, 3.0]) {
-    const ls = orbPedestalSparks({ bands: leftOnly, bass: 0, energy: 0.1, active: true }, t)
-    const rs = orbPedestalSparks({ bands: rightOnly, bass: 0, energy: 0.1, active: true }, t)
-    assert.ok(ls.length > 0 && ls.every(s => s.x < 0), `left-lane sparks must stay on the left rim at t=${t}`)
-    assert.ok(rs.length > 0 && rs.every(s => s.x > 0), `right-lane sparks must stay on the right rim at t=${t}`)
+  let rising = 0
+  for (let t = 1; t < 9; t += 0.05) {
+    const ls = orbPedestalSparks({ bands: leftOnly, bass: 0, energy: 0.1, active: true }, t).filter(s => s.y > 72)
+    const rs = orbPedestalSparks({ bands: rightOnly, bass: 0, energy: 0.1, active: true }, t).filter(s => s.y > 72)
+    rising += ls.length + rs.length
+    assert.ok(ls.every(s => s.x < 0), `left-lane sparks rise on the left at t=${t.toFixed(2)}`)
+    assert.ok(rs.every(s => s.x > 0), `right-lane sparks rise on the right at t=${t.toFixed(2)}`)
   }
+  assert.ok(rising > 0, 'checked sparks while they rise from the dock')
 })
 
-it('stamps the keyline halo one device pixel around the Orb at every DPR and isolates offscreen state', () => {
-  assert.deepEqual(orbKeylineOffsets(1), [[1, 0], [-1, 0], [0, 1], [0, -1]])
-  assert.deepEqual(orbKeylineOffsets(2), [[2, 0], [-2, 0], [0, 2], [0, -2]])
-
-  const created: Array<{ width: number; height: number; ops: Array<unknown[]> }> = []
-  const makeMockCtx = (ops: Array<unknown[]>) => {
+it('renders both soft smoked optical lens and solid dark glass backdrops from cached sprites with 0 live gradients', () => {
+  let liveGradients = 0
+  let maxShadowBlur = 0
+  let createdCanvases = 0
+  const draws: Array<{ img: unknown; alpha: number; op: string }> = []
+  const makeMockCtx = () => {
     const target: Record<string, unknown> = {
       fillStyle: '#000',
+      strokeStyle: '#000',
       globalAlpha: 1,
+      lineWidth: 1,
       globalCompositeOperation: 'source-over',
-      save() { ops.push(['save']) },
-      restore() { ops.push(['restore']) },
-      setTransform(...args: number[]) { ops.push(['setTransform', ...args]) },
-      translate(x: number, y: number) { ops.push(['translate', x, y]) },
-      clearRect(x: number, y: number, w: number, h: number) { ops.push(['clearRect', x, y, w, h]) },
-      fillRect(x: number, y: number, w: number, h: number) {
-        ops.push(['fillRect', target.globalCompositeOperation, target.fillStyle, x, y, w, h])
-      },
-      drawImage(img: unknown, dx: number, dy: number) {
-        ops.push(['drawImage', img, dx, dy, target.globalAlpha, target.globalCompositeOperation])
+      createLinearGradient: () => { liveGradients++; return { addColorStop() {} } },
+      createRadialGradient: () => { liveGradients++; return { addColorStop() {} } },
+      drawImage(img: unknown) {
+        draws.push({ img, alpha: target.globalAlpha as number, op: target.globalCompositeOperation as string })
       },
     }
-    return target as unknown as CanvasRenderingContext2D
+    let blur = 0
+    Object.defineProperty(target, 'shadowBlur', {
+      get: () => blur,
+      set: (v: number) => { blur = v; if (v > maxShadowBlur) maxShadowBlur = v },
+    })
+    return new Proxy(target, {
+      get(o, p) { return p in o ? o[p as string] : () => {} },
+      set(o, p, v) { o[p as string] = v; return true },
+    }) as unknown as CanvasRenderingContext2D
   }
 
   const prevDoc = (globalThis as { document?: unknown }).document
-  clearOrbKeylineCache()
+  clearNeuralSpriteCaches()
   ;(globalThis as { document?: unknown }).document = {
     createElement: () => {
-      const ops: Array<unknown[]> = []
-      const ctx = makeMockCtx(ops)
-      const canvas = { width: 0, height: 0, getContext: () => ctx, ops }
-      created.push(canvas)
-      return canvas
+      createdCanvases++
+      return { width: 0, height: 0, getContext: () => makeMockCtx() }
     },
   }
   try {
-    const mainOps: Array<unknown[]> = []
-    const mainCtx = makeMockCtx(mainOps)
-    let paintedCalls = 0
-    drawWithOrbKeyline(mainCtx, { width: 260, height: 330 }, 2, { x: 130, y: 168 }, g => {
-      paintedCalls++
-      g.fillRect(-10, -10, 20, 20)
-    }, 0.5)
-    assert.equal(paintedCalls, 1)
-    assert.equal(created.length, 2, 'allocates exactly two reusable offscreen canvases (layer + silhouette)')
-    assert.deepEqual([created[0].width, created[0].height], [520, 660])
-    assert.deepEqual([created[1].width, created[1].height], [520, 660])
-    assert.ok(created[0].ops.some(op => op[0] === 'save') && created[0].ops.some(op => op[0] === 'restore'))
-    assert.ok(created[1].ops.some(op => op[0] === 'fillRect' && op[1] === 'source-in' && op[2] === 'rgb(6,10,18)'))
-    const stamps = mainOps.filter(op => op[0] === 'drawImage')
-    assert.deepEqual(
-      stamps.slice(0, 4).map(op => [op[1], op[2], op[3], op[4]]),
-      [
-        [created[1], 2, 0, 0.5],
-        [created[1], -2, 0, 0.5],
-        [created[1], 0, 2, 0.5],
-        [created[1], 0, -2, 0.5],
-      ],
-    )
-    assert.deepEqual([stamps[4][1], stamps[4][2], stamps[4][3], stamps[4][4]], [created[0], 0, 0, 1])
+    const warmCtx = makeMockCtx()
+    drawOrbBackdrop(warmCtx, false, 2, 1, false)
+    drawOrbBackdrop(warmCtx, true, 2, 1, false)
+    drawOrbBackdrop(warmCtx, false, 2, 1, true)
+    drawOrbBackdrop(warmCtx, true, 2, 1, true)
+    assert.equal(createdCanvases, 2, 'lens and solid dark glass use distinct cached sprites')
 
-    // Second call reuses the exact same offscreen buffers
-    drawWithOrbKeyline(mainCtx, { width: 260, height: 330 }, 2, { x: 130, y: 168 }, () => {})
-    assert.equal(created.length, 2)
-
-    // Null-context fallback paints directly onto main ctx
-    clearOrbKeylineCache()
-    ;(globalThis as { document?: unknown }).document = {
-      createElement: () => ({ width: 0, height: 0, getContext: () => null }),
-    }
-    let fallbackTarget: unknown = null
-    drawWithOrbKeyline(mainCtx, { width: 260, height: 330 }, 1, { x: 130, y: 168 }, g => { fallbackTarget = g })
-    assert.equal(fallbackTarget, mainCtx)
+    liveGradients = 0
+    maxShadowBlur = 0
+    draws.length = 0
+    const ctx = makeMockCtx()
+    ctx.globalAlpha = 0.55
+    drawOrbBackdrop(ctx, false, 2, 0.55, false)
+    drawOrbBackdrop(ctx, false, 2, 0.55, true)
+    assert.equal(ctx.globalAlpha, 0.55, 'drawOrbBackdrop must preserve caller globalAlpha')
+    assert.equal(liveGradients, 0, 'cached backdrop draws must allocate 0 live per-frame gradients')
+    assert.equal(maxShadowBlur, 0, 'cached backdrop draws must never set shadowBlur')
+    assert.equal(draws.length, 2)
+    assert.notEqual(draws[0].img, draws[1].img, 'smoked optical lens and dark glass disc must render different sprites')
+    assert.equal(draws[0].op, 'source-over')
+    assert.equal(draws[1].op, 'source-over')
   } finally {
-    clearOrbKeylineCache()
+    clearNeuralSpriteCaches()
     if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document
     else (globalThis as { document?: unknown }).document = prevDoc
   }

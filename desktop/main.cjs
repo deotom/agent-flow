@@ -565,7 +565,7 @@ function sendOrbLayout(expanded) {
     darkBackdrop: settings.orbDarkBackdrop === true,
   })
 }
-/** Optional dark glass behind the Orb for maximum contrast; off by default (keyline halo only). */
+/** Optional solid dark glass behind the Orb for maximum contrast; off by default (smoked crystal glass by default). */
 function setOrbDarkBackdrop(enabled) {
   if (typeof enabled !== 'boolean' || enabled === (settings.orbDarkBackdrop === true)) return
   settings.orbDarkBackdrop = enabled

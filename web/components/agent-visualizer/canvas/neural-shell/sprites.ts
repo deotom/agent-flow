@@ -70,7 +70,7 @@ export function offscreenSprite(key: string, w: number, h: number, dpr: number, 
 }
 
 export function glowS(color: string, dpr: number): Sprite {
-  return offscreenSprite(`g:${color}`, 128, 128, dpr, (g, s) => {
+  const sprite = offscreenSprite(`g:${color}`, 128, 128, dpr, (g, s) => {
     const r = s / 2
     const gr = g.createRadialGradient(r, r, 0, r, r, r)
     gr.addColorStop(0, rgba(mixHex(color, '#ffffff', 0.45), 0.85))
@@ -81,6 +81,8 @@ export function glowS(color: string, dpr: number): Sprite {
     g.fillStyle = gr
     g.fillRect(0, 0, s, s)
   })
+  softSprites.add(sprite)
+  return sprite
 }
 
 export function pinS(color: string, dpr: number): Sprite {
@@ -190,8 +192,30 @@ export function labelSprite(n: NeuralNode, narrow: boolean, dpr: number): Sprite
   return out
 }
 
+/** Wide soft glow sprites; a keyline pass defers them so they never cast a dark silhouette. */
+const softSprites = new WeakSet<Sprite>()
+export interface DeferredBlit { s: Sprite; x: number; y: number; size: number; alpha: number; transform: DOMMatrix; op: GlobalCompositeOperation }
+let deferredSoft: DeferredBlit[] | null = null
+/** While a list is set, soft glow blits are recorded into it instead of painted. Pass null to stop. */
+export function deferSoftBlits(list: DeferredBlit[] | null): void { deferredSoft = list }
+/** Paint recorded soft glows with the transform and blend they were issued with. */
+export function replayDeferredBlits(ctx: CanvasRenderingContext2D, list: readonly DeferredBlit[]): void {
+  ctx.save()
+  for (const b of list) {
+    ctx.setTransform(b.transform)
+    ctx.globalCompositeOperation = b.op
+    ctx.globalAlpha = b.alpha
+    ctx.drawImage(b.s.c, b.x - b.size / 2, b.y - b.size / 2, b.size, b.size)
+  }
+  ctx.restore()
+}
+
 export function blit(ctx: CanvasRenderingContext2D, s: Sprite, x: number, y: number, size: number, alpha: number): void {
   if (alpha <= 0.003) return
+  if (deferredSoft && softSprites.has(s)) {
+    deferredSoft.push({ s, x, y, size, alpha: clamp(alpha, 0, 1), transform: ctx.getTransform(), op: ctx.globalCompositeOperation })
+    return
+  }
   ctx.globalAlpha = clamp(alpha, 0, 1)
   ctx.drawImage(s.c, x - size / 2, y - size / 2, size, size)
 }
